@@ -65,6 +65,15 @@ class SafeLab:
         finally:
             self._lab.actor = before
 
+    def _write(self, name: str, args: dict, call):
+        """A write to the lab; a lab part that is read-only (its error has read_only) is a refused action."""
+        try:
+            return self._as_actor(call)
+        except Exception as error:
+            if getattr(error, "read_only", False):
+                self._refuse(name, args, str(error))
+            raise
+
     def _refuse(self, name: str, args: dict, why: str) -> None:
         """Warning note and PermissionError."""
         text = f"permission: refused {name}({args}) for {self.actor}: {why}"
@@ -121,7 +130,7 @@ class SafeLab:
             self.note(f"set_target {T:g} C: room temperature unknown, target vs room check skipped")
         elif target_vs_room(T, room):
             self.note(f"set_target: {target_vs_room(T, room)}", level="warning")
-        return self._as_actor(lambda: self._lab.set_target(T))
+        return self._write("set_target", args, lambda: self._lab.set_target(T))
 
     def set_control(self, on: bool) -> None:
         """Switch the PID on or off (the Temperature agent may only switch it on)."""
@@ -129,7 +138,7 @@ class SafeLab:
         self._allow("set_control", args)
         if self.role == "temperature_agent" and on is not True:
             self._refuse("set_control", args, "the temperature_agent role may only switch the control on")
-        return self._as_actor(lambda: self._lab.set_control(on))
+        return self._write("set_control", args, lambda: self._lab.set_control(on))
 
     def measure_map(self) -> dict:
         """A new map (see the lab)."""

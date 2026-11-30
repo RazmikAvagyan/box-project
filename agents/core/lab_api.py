@@ -38,6 +38,11 @@ class LabError(RuntimeError):
     """A hardware error of a lab (box not answering, camera failure, ...)."""
 
 
+class ReadOnlyError(LabError):
+    """A write to a lab part that may only be read (e.g. the box while its cooler is broken)."""
+    read_only = True                    # SafeLab reports it as a refused action (it does not import this module)
+
+
 class Lab(ABC):
     """The interface of every lab. Attributes: clock (lab time in s), actor (who acts now, written to the database),
     run_id (the run in the lab database, or None), n_points (camera points, or None if unknown)."""

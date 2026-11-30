@@ -739,6 +739,34 @@ def plot_kalman_summary(
     return _save(fig, path)
 
 
+def plot_agent_run(steps: dict[str, np.ndarray], maps: np.ndarray, checks: tuple[np.ndarray, np.ndarray], path: str | Path,
+                   title: str) -> Path:
+    """One agent run of the real setup over time (min), three panels: the focus enhancement eta of every step photo
+    (steps "t_s", "eta" (n,)) with a vertical line at every new map (maps: t_s (k,)) and a dotted one at every map check;
+    the check values (checks: t_s (j,), correlation (j,)); and the temperatures (steps "slm_C", "box_C", "room_C")."""
+    fig, (ax_e, ax_c, ax_t) = plt.subplots(3, 1, figsize=(FIGSIZE[0], 1.8 * FIGSIZE[1]), sharex=True, layout="constrained",
+                                           gridspec_kw={"height_ratios": [3, 1.5, 2]})
+    fig.suptitle(title)
+    t = steps["t_s"] / 60.0
+    ax_e.plot(t, steps["eta"], marker=".", color="black", label="focus η (every step)")
+    for k, t_map in enumerate(maps):
+        ax_e.axvline(t_map / 60.0, color="tab:green", linewidth=1.5, label="new map" if k == 0 else None)
+    for k, t_check in enumerate(checks[0]):
+        ax_e.axvline(t_check / 60.0, color="tab:blue", linestyle=":", linewidth=1, label="map check" if k == 0 else None)
+    ax_c.plot(checks[0] / 60.0, checks[1], "o", color="tab:blue", label="map check (prediction correlation)")
+    for key, style, name in [("slm_C", "-", "SLM"), ("box_C", "--", "box"), ("room_C", ":", "room")]:
+        if np.isfinite(steps[key]).any():
+            ax_t.plot(t, steps[key], linestyle=style, linewidth=1.5, label=name)
+    ax_e.set_ylabel("focus enhancement η")
+    ax_c.set_ylabel("check")
+    ax_t.set_ylabel("temperature (°C)")
+    ax_t.set_xlabel("time since the start of the run (min)")
+    for ax in (ax_e, ax_c, ax_t):
+        ax.grid(alpha=GRID_ALPHA)
+        ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    return _save(fig, path)
+
+
 def plot_focus_test(table: dict[str, np.ndarray], path: str | Path, title: str) -> Path:
     """Focus test of the real maps (real_lab/focus_test.py columns, one row per run and point): left, eta vs N
     (unclipped filled, clipped hollow; squares for a scaled SLM phase) with pi/4 N + 1, log scales; right, check_map
@@ -966,6 +994,9 @@ if __name__ == "__main__":
                                  "PID b": {"Kalman": (hold["t_s"], hold["T_true"], hold["target"], hold["duty"] / 10.23)}},
                                 {"PID a": (10.0, 40.0), "PID b": (5.0, 30.0)}, out / "kalman_summary.png",
                                 "Kalman filter: same temperature, much calmer cooler"),
+            plot_agent_run({"t_s": np.arange(10.0) * 30, "eta": np.linspace(40, 20, 10), "slm_C": np.full(10, 27.0),
+                            "box_C": np.full(10, 22.4), "room_C": np.full(10, 20.6)}, np.array([0.0, 150]),
+                           (np.array([60.0, 120, 180]), np.array([0.8, 0.6, 0.85])), out / "agent_run.png", "Agent run"),
             plot_focus_test({"grid": np.array([4.0, 4, 8]), "N": np.array([16.0, 16, 64]), "L_ratio": np.array([8.0, 16, 8]),
                              "phase_scale": np.array([1.0, 1.0, 1.0]), "check": np.array([0.8, 0.85, 0.84]),
                              "check_again": np.array([0.79, 0.84, 0.82]), "point": np.array([0.0, 0, 0]),

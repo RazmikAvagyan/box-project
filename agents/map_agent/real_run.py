@@ -1,0 +1,177 @@
+"""
+real_run.py - the real AI test: the Map agent (the same code as in the simulation) on the real optics, the box only read.
+
+The Map agent works on SafeLab(RealLab): the real SLM, camera and laser (laser switched on by hand), the box and room
+temperatures only read (REAL_BOX read_only: box writes are refused). Every step_s it takes one focus photo at
+focus_point; its loop runs every check_every_s (and on a watchdog alarm) and decides with its brain (REAL_AGENT_RUN
+brain: an AI provider, or "rules" for the baseline). Everything goes into the lab database under the run name
+real_agent_<brain>_<date_time> (actions, AI decisions with their reasons, focus etas, maps, checks, thermometer rows, a
+step note with the SLM, box and room temperatures). One line per step is printed; Ctrl+C stops the run cleanly (SLM
+blanked and closed, camera closed) and the analysis still runs on what was recorded.
+
+Afterwards: the data analyst (same brain) on the run, the Scientist's review (same brain), and one plot (eta over time
+with the maps and checks, the checks, the temperatures), in results/real_box/agent_runs/<run name>/ (fake devices:
+results/hardware_test_fake/agent_runs/), with steps.csv and usage.json (AI calls and tokens of the Map agent's brain).
+
+python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
+python -m agents.map_agent.real_run --brain rules          the rules baseline
+python -m agents.map_agent.real_run --fake --brain fake --duration_s 120   at home: fake devices, stand-in box, no network
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from langchain_core.callbacks import get_usage_metadata_callback
+
+from agents.core import brain as brains
+from agents.core.human import Human
+from agents.core.state import LabState
+from agents.map_agent.loop import MapTask
+from agents.reporting import data_analyst, scientist
+from analysis import plots
+from config import REAL_AGENT_RUN as SETTINGS
+from config import REAL_BOX, STATE
+from real_lab import stand_in
+from real_lab.hardware import FakeSLM
+from real_lab.lab import RealLab
+
+
+def step_line(step: dict) -> str:
+    """One printed line per step."""
+    fmt = lambda v, f: "-" if v is None or (isinstance(v, float) and np.isnan(v)) else format(v, f)
+    return (f"t {step['t_s']:6.0f} s  eta {step['eta']:6.1f}  check {fmt(step['last_check'], '.3f')}  map age "
+            f"{fmt(step['map_age_s'], '.0f')} s  SLM {fmt(step['slm_C'], '.2f')} C  box {fmt(step['box_C'], '.2f')} C  "
+            f"room {fmt(step['room_C'], '.2f')} C  agent: {step['action']}")
+
+
+def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"]) -> Path:
+    """One run; returns its output folder."""
+    s = SETTINGS
+    fake_box = fake is True                              # --fake: the stand-in box and room on 127.0.0.1
+    run_name = f"real_agent_{brain}_{datetime.now():%Y-%m-%d_%H-%M}" + ("_fake" if fake_box else "")
+    server = None
+    if fake_box:
+        server, box_url, room_url = stand_in.start(s["stand_in_box_C"], s["stand_in_target_C"], s["stand_in_room_C"],
+                                                   s["stand_in_probe_C"])
+    else:
+        box_url, room_url = REAL_BOX["url"], REAL_BOX["room_url"]
+    state = LabState(state_path)
+    for key in brains.USAGE:
+        brains.USAGE[key] = 0
+    hardware = {"slm_macro_grid": s["grid"], "map_L_ratio": s["map_L_ratio"],
+                **({"fake_drift_tau_s": s["fake_drift_tau_s"]} if fake_box else {})}
+    lab = RealLab(state, run_name, box_url, room_url, hardware_settings=hardware, fake_hardware=fake)
+    task = MapTask(lab, state, brain, s["switches"], Human(s["human_mode"]), None, s["check_every_s"], s["focus_point"])
+    lab.actor = task.name
+    steps, kind = [], "real"
+    print(f"run {run_name}: brain {brain}, grid {s['grid']} (N {lab.N}), L = {s['map_L_ratio']} N, focus point "
+          f"{s['focus_point']} every {s['step_s']} s, check every {s['check_every_s']} s, {duration_s / 60:.0f} min. "
+          "Laser is switched on by hand. Wear goggles. Ctrl+C stops the run.")
+    try:
+        task.start()                                     # opens the SLM and camera, warm-up, the first map
+        kind = "fake" if isinstance(lab._slm, FakeSLM) else "real"
+        k = 0
+        while lab.clock < duration_s:
+            k += 1
+            if lab.clock < k * s["step_s"]:
+                lab.wait(k * s["step_s"] - lab.clock)
+            task.on_step()
+            reason = task.due(task.alarms(), [])
+            if reason:
+                task.run_loop(reason)
+                plan = task.last_done["plan"]
+                action = f"{reason}: " + (", ".join(name for name, _ in plan) or "no action")
+            else:
+                task.record()
+                action = "-"
+            status = lab.get_status()
+            step = {"t_s": task.step["t_step"], "eta": task.step["eta"], "last_check": status["last_check"],
+                    "map_age_s": status["map_age_s"], "slm_C": lab.slm_temperature(),
+                    "box_C": task.step["reading"]["kalman"], "room_C": task.step["reading"]["room"], "action": action}
+            steps.append(step)
+            lab.note(f"step: eta {step['eta']:.2f}, SLM {step['slm_C']:.2f} C, box {step['box_C']:.2f} C, room "
+                     + ("-" if step["room_C"] is None else f"{step['room_C']:.2f}") + " C")
+            print(step_line(step))
+    except KeyboardInterrupt:
+        print("\nstopped by Ctrl+C: closing the SLM and camera, then the analysis of what was recorded")
+    finally:
+        lab.close()                                      # SLM blanked and closed, camera closed
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+    return finish(run_name, state, task, lab, steps, brain, duration_s, kind)
+
+
+def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: list[dict], brain: str,
+           duration_s: float, kind: str) -> Path:
+    """Save the steps and the AI usage, run the data analyst and the Scientist's review, draw the plot."""
+    out = Path(SETTINGS["fake_out_dir" if kind == "fake" else "out_dir"]) / run_name
+    out.mkdir(parents=True, exist_ok=True)
+    if steps:
+        with open(out / "steps.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(steps[0]))
+            writer.writeheader()
+            writer.writerows(steps)
+    usage = dict(brains.USAGE)
+    maps = state.query("SELECT t_s, kind, correlation, duration_s FROM maps WHERE run_id = ? ORDER BY t_s", (lab.run_id,))
+    fallbacks = state.query("SELECT COUNT(*) AS n FROM notes WHERE run_id = ? AND text LIKE 'brain fallback%'",
+                            (lab.run_id,))[0]["n"]
+    eta = np.array([st["eta"] for st in steps]) if steps else np.array([np.nan])
+    checks = [m["correlation"] for m in maps if m["kind"] == "check"]
+    summary = {"run_name": run_name, "brain": brain, "devices": kind, "duration_s": float(steps[-1]["t_s"]) if steps
+               else 0.0, "planned_duration_s": duration_s, "steps": len(steps), "N": lab.N, "mean_eta": float(np.nanmean(eta)),
+               "first_eta": float(eta[0]), "last_eta": float(eta[-1]), "maps": sum(m["kind"] == "measure" for m in maps),
+               "checks": len(checks), "median_check": float(np.median(checks)) if checks else float("nan"),
+               "min_check": float(min(checks)) if checks else float("nan"),
+               "lab_time_on_maps_s": float(sum(m["duration_s"] for m in maps)), "ai_calls": usage["calls"],
+               "minutes_per_map": (float(steps[-1]["t_s"]) / 60 / max(1, sum(m["kind"] == "measure" for m in maps)))
+               if steps else float("nan"),
+               "map_time_share_pct": 100 * float(sum(m["duration_s"] for m in maps)) / float(steps[-1]["t_s"])
+               if steps else float("nan"),
+               "ai_errors": usage["errors"], "input_tokens": usage["input_tokens"],
+               "output_tokens": usage["output_tokens"], "fallbacks": fallbacks}
+    (out / "usage.json").write_text(json.dumps({"map_agent_brain": brain, **usage}, indent=2))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"\nAI calls of the Map agent's brain: {usage['calls']} ({usage['errors']} failed), tokens in "
+          f"{usage['input_tokens']}, out {usage['output_tokens']}; {fallbacks} loops fell back to the rules")
+    if not steps:                                         # stopped before the first step: nothing to analyse
+        print(f"no step was recorded (stopped before the first focus photo); saved {out / 'summary.json'}")
+        return out
+    info = {"script": "agents/map_agent/real_run.py", "operator": "full Map agent on the real setup", "brain": brain,
+            "PID": "box read only (cooler broken)", "seed": 0, "map rule": "fresh level", "sample drift": "real",
+            "lab time of the run (s)": summary["duration_s"], "mean eta": summary["mean_eta"]}
+    with get_usage_metadata_callback() as analysis_usage:     # the tokens of the analyst's and the Scientist's AI calls
+        data_analyst.analyze_and_save(state, lab.run_id, brain, out, info)
+        review = scientist.review_run(summary, out / f"{run_name}.json", brain, out)
+    tokens = {model: dict(u) for model, u in analysis_usage.usage_metadata.items()}
+    (out / "usage.json").write_text(json.dumps({"map_agent_brain": brain, **usage, "analysis_tokens": tokens}, indent=2))
+    print("analysis (data analyst + Scientist) tokens: " + (", ".join(
+        f"{model}: in {u.get('input_tokens', 0)}, out {u.get('output_tokens', 0)}" for model, u in tokens.items()) or "none"))
+    print(f"data analyst: {out / (run_name + '.md')}; Scientist review: {out / 'review.md'} "
+          f"({sum(len(c) for c in review['claims'].values())} sentences, {len(review['dropped'])} dropped)")
+    if steps:
+        arrays = {key: np.array([np.nan if st[key] is None else st[key] for st in steps], dtype=float)
+                  for key in ("t_s", "eta", "slm_C", "box_C", "room_C")}
+        png = plots.plot_agent_run(arrays, np.array([m["t_s"] for m in maps if m["kind"] == "measure"]),
+                                   (np.array([m["t_s"] for m in maps if m["kind"] == "check"]), np.array(checks)),
+                                   out / "01_eta_maps_checks_temperatures.png",
+                                   f"Map agent on the real setup ({kind} devices), brain {brain}, grid {SETTINGS['grid']}: "
+                                   f"focus η, maps and checks, temperatures\n{run_name}")
+        print(f"saved {png}")
+    return out
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="The Map agent on the real optics (box read only)")
+    parser.add_argument("--brain", default=SETTINGS["brain"], help='AI_BRAIN provider, "rules" or "fake"')
+    parser.add_argument("--duration_s", type=float, default=SETTINGS["duration_s"])
+    parser.add_argument("--fake", action="store_true", help="fake SLM and camera, stand-in box and room (any machine)")
+    args = parser.parse_args()
+    run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"])

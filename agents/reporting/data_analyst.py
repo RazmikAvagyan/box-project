@@ -209,7 +209,7 @@ def map_staleness(data: dict) -> list[dict]:
     the focus brightness before and after each new map."""
     dT, check = MapPredictor(data["state"], data["run_id"]).pairs()
     out = []
-    if len(dT) >= 3:
+    if len(dT) >= 3 and np.ptp(dT) > 0:              # a fit needs temperature changes that differ (not a constant box)
         evidence = {"table": "maps + temperatures", "pairs": len(dT), "dT_max_C": float(dT.max())}
         c0, c0_se, a, a_se = _fit(dT, check, dT ** 2)
         if a > 0:

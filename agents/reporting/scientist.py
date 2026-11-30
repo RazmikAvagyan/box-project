@@ -453,6 +453,8 @@ def ask(state: ScientistState, prompt: str) -> dict:
         reply = chat_model(state["brain"], key, SETTINGS["max_tokens"], SETTINGS["timeout_s"]).invoke(
             [HumanMessage(prompt)])
     text = reply.content if isinstance(reply, AIMessage) else str(reply)
+    if isinstance(text, list):                      # some chat models answer with a list of text parts
+        text = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in text)
     return json.loads(text[text.find("{"):text.rfind("}") + 1])
 
 
@@ -698,6 +700,73 @@ def run_scientist(brain: str, out_dir: Path, replies: list | None = None) -> dic
                  ("check", "write"), ("write", END)]:
         graph.add_edge(a, b)
     return graph.compile().invoke({"brain": brain, "replies": list(replies or []), "log": []})
+
+
+RUN_SECTIONS = ["The run", "Map quality and staleness", "What the agent did"]
+
+
+def run_sentences(S: dict) -> dict[str, list[dict]]:
+    """The rules brain's sentences on one agent run of the real setup, from its summary ("run:" sources)."""
+    out = {h: [] for h in RUN_SECTIONS}
+    say = lambda section, text, *ids: out[section].append({"text": text, "sources": list(ids)})
+    say(RUN_SECTIONS[0], f"The run lasted {S['run:duration_s'] / 60:.1f} min with {S['run:steps']:.0f} focus photos "
+        f"(N {S['run:N']:.0f} SLM inputs); mean eta {S['run:mean_eta']:.1f}, from {S['run:first_eta']:.1f} at the "
+        f"start to {S['run:last_eta']:.1f} at the end.", "run:duration_s", "run:steps", "run:N", "run:mean_eta",
+        "run:first_eta", "run:last_eta")
+    if S["run:checks"] > 0:
+        say(RUN_SECTIONS[1], f"{S['run:checks']:.0f} map checks gave a median of {S['run:median_check']:.3f} "
+            f"(lowest {S['run:min_check']:.3f}); the agent measured {S['run:maps']:.0f} maps, one every "
+            f"{S['run:minutes_per_map']:.1f} min on average.", "run:checks", "run:median_check", "run:min_check",
+            "run:maps", "run:minutes_per_map")
+    say(RUN_SECTIONS[2], f"It spent {S['run:lab_time_on_maps_s']:.0f} s on maps and checks, "
+        f"{S['run:map_time_share_pct']:.0f} % of the run.", "run:lab_time_on_maps_s", "run:map_time_share_pct")
+    say(RUN_SECTIONS[2], f"The brain made {S['run:ai_calls']:.0f} AI calls ({S['run:ai_errors']:.0f} failed) with "
+        f"{S['run:input_tokens']:.0f} input and {S['run:output_tokens']:.0f} output tokens; {S['run:fallbacks']:.0f} "
+        "loops fell back to the rules.", "run:ai_calls", "run:ai_errors", "run:input_tokens", "run:output_tokens",
+        "run:fallbacks")
+    return out
+
+
+def review_run(summary: dict, analyst_report: Path, brain: str, out_dir: Path, replies: list | None = None) -> dict:
+    """The Scientist on one agent run of the real setup (no experiments): sources = the run's summary numbers ("run:")
+    and the data analyst's findings of the run ("analysis:"); the sentences come from the brain (AI_BRAIN provider,
+    "fake" with scripted replies, or the rules), every one checked with check_claim (failures dropped and listed).
+    Writes review.md and review.json in out_dir; returns the review."""
+    sources = {f"run:{k}": float(v) for k, v in summary.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    findings = json.loads(Path(analyst_report).read_text())["findings"]
+    for i, f in enumerate(findings):
+        if f.get("value") is not None:
+            sources[f"analysis:{f['kind']}#{i}"] = float(f["value"])
+    sentences, note, log = run_sentences(sources), "rules brain (no AI)", []
+    if brain not in ("rules", "fake") or (brain == "fake" and replies):
+        try:
+            answer = ask({"brain": brain, "replies": list(replies or [])}, (
+                "You review one run of an AI agent that keeps the transmission map of a real optical setup fresh and "
+                f"focuses light. Write the sections {RUN_SECTIONS} from these numbers only, citing the source ids of "
+                "every number in 'sources'. Answer JSON {\"sections\": {heading: [{\"text\": ..., \"sources\": "
+                "[...]}]}}.\n\nSources:\n" + sources_text(sources)))
+            sentences, note = answer["sections"], f"AI brain {brain}" if brain != "fake" else "fake brain"
+        except Exception as error:
+            log.append(f"scientist fallback (review): {error}")
+            note = f"rules brain (the {brain} brain failed: {str(error)[:120]})"
+    claims, dropped = {h: [] for h in RUN_SECTIONS}, []
+    for heading, items in sentences.items():
+        for item in items:
+            why = check_claim(item, sources)
+            (dropped.append({"section": heading, "text": item.get("text", ""), "why": why}) if why
+             else claims.setdefault(heading, []).append(item))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"# Scientist review: {summary.get('run_name', '')}", "", f"{note}; every sentence's numbers were checked "
+             "against the run's summary and the data analyst's findings.", ""]
+    for heading in claims:
+        lines += [f"## {heading}", ""] + [f"- {c['text']}" for c in claims[heading]] + [""]
+    if dropped:
+        lines += ["## Dropped sentences", ""] + [f"- ({d['why']}) {d['text']}" for d in dropped]
+    (out_dir / "review.md").write_text("\n".join(lines) + "\n")
+    review = {"brain": note, "claims": claims, "dropped": dropped, "log": log,
+              "sources": {i: sources[i] for c in claims.values() for item in c for i in item["sources"]}}
+    (out_dir / "review.json").write_text(json.dumps(review, indent=2, default=str))
+    return review
 
 
 def choose_brain() -> str:

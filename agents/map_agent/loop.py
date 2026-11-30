@@ -314,14 +314,18 @@ class MapTask:
     wake_topics = ("box stable again", "target changed")      # messages that make its loop run at once
 
     def __init__(self, api, state: LabState, brain: str, switches: dict | None, human: Human | None = None,
-                 prediction_form: dict | None = None):
+                 prediction_form: dict | None = None, check_every_s: float = BASELINE["check_every_s"],
+                 focus_point: int = DRIFT_TEST["focus_target"]):
         """api: the lab (lab_api.Lab); the agent reaches it through SafeLab (map_agent role);
-        prediction_form: the predictor's staleness form (None = the original gaussian)."""
+        prediction_form: the predictor's staleness form (None = the original gaussian); check_every_s: the scheduled
+        loop interval (the simulation's BASELINE value by default); focus_point: the camera point of the step photo."""
+        self.check_every_s, self.focus_point = check_every_s, focus_point
+        self.last_done = None                  # what the last loop did (obs, problems, plan, results, verify)
         self.lab = api
         self.api = SafeLab(api, self.name, role="map_agent")
         self.agent = Agent(self.api, state, self.name, brain, switches, human, prediction_form)
         self.rec = {k: [] for k in ["t_s", "eta", "kalman", "T_true", "target", "measured", "checked"]}
-        self.lab_time, self.last_loop, self.next_after = 0.0, api.clock, BASELINE["check_every_s"]
+        self.lab_time, self.last_loop, self.next_after = 0.0, api.clock, check_every_s
         self.wakes, self.skipped = [], 0    # watchdog wakes (t_s, alarms, acted) and checks skipped by the prediction
         self.last_target = api.get_status()["target"]
         self.step = {}
@@ -333,7 +337,7 @@ class MapTask:
 
     def on_step(self) -> None:
         """The task's work at the start of every step: a focus photo and the thermometer."""
-        self.step = {"t_step": self.api.clock, "eta": self.api.focus(DRIFT_TEST["focus_target"]),
+        self.step = {"t_step": self.api.clock, "eta": self.api.focus(self.focus_point),
                      "reading": self.api.get_temperature()}
         self.step["target"] = self.api.get_status()["target"]
 
@@ -363,7 +367,7 @@ class MapTask:
         if reason != "schedule":
             api.note(f"wake: {reason}")
         t0 = api.clock
-        done = self.agent.run_once()
+        done = self.last_done = self.agent.run_once()
         self.skipped += done["obs"]["predicted"]
         if reason.startswith("watchdog"):
             self.wakes.append((t0, reason.removeprefix("watchdog ").split(", "), bool(done["plan"])))
@@ -372,7 +376,7 @@ class MapTask:
         self.lab_time += api.clock - t0
         self.last_loop, self.last_target = t0, self.step["target"]
         retry = "box not stable" in done["problems"]
-        self.next_after = SETTINGS["retry_after_s"] if retry else BASELINE["check_every_s"]
+        self.next_after = SETTINGS["retry_after_s"] if retry else self.check_every_s
         self.record(measured, checked)
 
     def record(self, measured: bool = False, checked: int = 0) -> None:

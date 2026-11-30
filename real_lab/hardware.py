@@ -323,6 +323,7 @@ class FakeCamera:
         self.rng = np.random.default_rng(seed)
         self.grain = s["fake_grain_px"]                           # speckle grain: one random output per grain
         self.shutter = s["shutter"]                               # light scales linearly with the exposure
+        self.drift_tau_s, self._t = s["fake_drift_tau_s"], None   # optional slow drift of the fake sample
         n_in, n_out = 16 * 16, (self.shape[0] // self.grain) * (self.shape[1] // self.grain)
         self.T = (self.rng.normal(size=(n_in, n_out)) + 1j * self.rng.normal(size=(n_in, n_out))) / np.sqrt(2 * n_in)
 
@@ -349,6 +350,12 @@ class FakeCamera:
         E_in = blocks.reshape(1, -1)                                  # (1 x N), row convention E_out = E_in @ T
         coarse = np.abs(E_in @ self.T).reshape(self.shape[0] // self.grain, self.shape[1] // self.grain) ** 2
         speckle = np.kron(coarse, np.ones((self.grain, self.grain)))  # grains of grain x grain pixels
+        if self.drift_tau_s is not None:
+            # The field decorrelates as exp(-dt / tau): mix in a fresh random transmission (the variance stays 1).
+            now = time.monotonic()
+            rho = 1.0 if self._t is None else np.exp(-(now - self._t) / self.drift_tau_s)
+            fresh = (self.rng.normal(size=self.T.shape) + 1j * self.rng.normal(size=self.T.shape)) / np.sqrt(2 * self.T.shape[0])
+            self.T, self._t = rho * self.T + np.sqrt(1 - rho ** 2) * fresh, now
         exposure = self.shutter / self.s["shutter"]
         frame = exposure * 200 * speckle / 3.0 + self.rng.normal(0, 1, self.shape) + 2     # dark level 2 counts
         return np.clip(np.round(frame), 0, 255).astype(np.float32)

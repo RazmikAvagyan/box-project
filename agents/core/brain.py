@@ -164,11 +164,37 @@ def chat_model(provider: str, key: str, max_tokens: int | None = None, timeout_s
                       temperature=s["temperature"], request_timeout=s["timeout_s"], max_retries=0)
 
 
+# AI calls of this process (the Map agent's): count, failed ones, and the tokens LangChain reports (usage metadata).
+USAGE = {"calls": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0}
+
+
 def ask_model(provider: str, text: str, key: str) -> str:
-    """One LangChain call with structured output (PlanAnswer); returns the answer as JSON text for parse()."""
+    """One LangChain call with structured output (PlanAnswer); returns the answer as JSON text for parse(). Counts the
+    call and its tokens in USAGE."""
     # json_schema: the model answers in the PlanAnswer schema (forced tool calling is not supported on newer Claude models).
-    answer = chat_model(provider, key).with_structured_output(PlanAnswer, method="json_schema").invoke(text)
-    return json.dumps(answer.model_dump())
+    model = chat_model(provider, key).with_structured_output(PlanAnswer, method="json_schema", include_raw=True)
+    USAGE["calls"] += 1
+    try:
+        result = model.invoke(text)
+    except Exception:
+        USAGE["errors"] += 1
+        raise
+    usage = getattr(result["raw"], "usage_metadata", None) or {}
+    USAGE["input_tokens"] += usage.get("input_tokens", 0)
+    USAGE["output_tokens"] += usage.get("output_tokens", 0)
+    if result["parsed"] is None:
+        raise ValueError(f"the answer does not fit the plan schema: {result.get('parsing_error')}")
+    return json.dumps(result["parsed"].model_dump())
+
+
+def failure_text(error: Exception) -> str:
+    """A short reason for a failed brain call; a rate limit or quota error (HTTP 429) says so clearly."""
+    text = str(error)
+    if "429" in text or "RESOURCE_EXHAUSTED" in text or "quota" in text.lower() or "rate limit" in text.lower():
+        return f"AI quota or rate limit reached (429), the rules decide: {text[:200]}"
+    if "403" in text or "PERMISSION_DENIED" in text or "billing" in text.lower():
+        return f"AI access denied (403: key, project or billing), the rules decide: {text[:200]}"
+    return text if isinstance(error, (ValueError, RuntimeError)) else f"{type(error).__name__}: {text}"
 
 
 
@@ -204,9 +230,8 @@ class AIBrain:
         """{"plan": [(name, args)], "note": "plan (<provider>): ... because ..." or None, "fallback": why or None}."""
         try:
             plan, reason = parse(self.ask(prompt(obs, problems), problems))
-        except Exception as e:      # any brain error: the rules decide this loop, the run goes on
-            why = str(e) if isinstance(e, (ValueError, RuntimeError)) else f"{type(e).__name__}: {e}"
-            return {"plan": rules_plan(problems), "note": None, "fallback": why}
+        except Exception as e:      # any brain error (also a 429 quota error): the rules decide this loop, the run goes on
+            return {"plan": rules_plan(problems), "note": None, "fallback": failure_text(e)}
         actions = ", ".join(name + (f"({args})" if args else "") for name, args in plan) or "no action"
         return {"plan": plan, "note": f"plan ({self.provider}): {actions} because {reason[:200]}", "fallback": None}
 
@@ -311,6 +336,12 @@ if __name__ == "__main__":
         assert (d["fallback"] is None and d["plan"] == actions) if ok else \
             (d["plan"] == rules_plan(problems) and d["fallback"].startswith("plan too long"))
     print("plan limits: ok")
+
+    def quota_error(text, key, model):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: Quota exceeded for metric generate_content_free_tier_requests")
+    d = AIBrain("gemini", quota_error).decide(obs, problems)
+    print(f"{'429 quota':15} -> plan {d['plan']}, brain fallback: {d['fallback'][:70]}")
+    assert d["plan"] == rules_plan(problems) and d["fallback"].startswith("AI quota or rate limit reached (429)")
     del os.environ[key_name]
     if real_key is not None:
         os.environ[key_name] = real_key

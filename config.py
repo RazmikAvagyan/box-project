@@ -224,7 +224,8 @@ AI_BRAIN = {
     "test_provider": "claude",     # real provider the agents.map_agent.loop self-test also runs when its key is found
     "models": {
         "claude": "claude-sonnet-5-5",   # [source: Anthropic model list, 2026-11]
-        "gemini": "gemini-3.8-flash",    # [source: ai.google.dev/gemini-api/docs/models, 2026-11: recommended for new projects]
+        "gemini": "gemini-3.5-flash-lite",   # free tier about 500 requests/day and 15/min; gemini-3.8-flash allows only
+                                             # 20/day [source: ai.google.dev/gemini-api/docs/rate-limits, 2026-11]
         "openai": "gpt-6.2-sol",         # [source: developers.openai.com/api/docs/models, 2026-11: balance of intelligence and cost]
     },
     # Names of the environment variables that hold the keys (the keys themselves live only in .env).
@@ -310,6 +311,7 @@ HARDWARE = {
     "maps_dir": "results/real_box/maps",               # measure_map saves E_in, I, X_est, reference frame there
     "fake_maps_dir": "results/hardware_test_fake/maps",   # the same with the fake devices (not committed)
     "fake_grain_px": 12,           # px, speckle grain of the fake camera [estimate: fake devices only]
+    "fake_drift_tau_s": None,      # s, field decorrelation time of the fake sample (None: no drift) [fake devices only]
     # Camera: Alkeria Celera C5S-MP over USB3, Python module alkusb3 (on the lab PC) [source: lab PC config4 / utils.py, 2026-11-26]
     "camera_index": 0,             # [source: lab PC config4 / utils.py, 2026-11-26]
     "image_start_x": 1136,         # px, window corner [source: lab PC config4 / utils.py, 2026-11-26]
@@ -336,6 +338,35 @@ HARDWARE = {
                                    # settling [source: lab PC test 2026-11-27]
     "out_dir": "results/real_box/hardware_test",      # hardware_test.py with the real devices
     "fake_out_dir": "results/hardware_test_fake",     # hardware_test.py with the fake devices (not committed)
+}
+
+REAL_AGENT_RUN = {
+    # agents/map_agent/real_run.py: the Map agent (same code as in the simulation) on SafeLab(RealLab), box only read.
+    "duration_s": 1800,            # s, length of a run (30 min)
+    "brain": "gemini",             # AI_BRAIN provider; "rules" for the baseline run
+    "grid": 8,                     # SLM macro grid (N = 64)
+    "map_L_ratio": 8,              # map patterns per input; set from the focus test (real_lab/focus_test.py)
+    "focus_point": 27,             # camera point of the focus photo taken every step
+    "step_s": 30,                  # s, one focus photo (focus at focus_point) every step
+    # s, scheduled map check: the real sample decorrelates within minutes (reference frame correlation 0.9 after
+    # ~150 s, 0.5 after ~450 s with the box closed, 2026-11-27), not the 30-120 min the simulation assumed (300 s)
+    "check_every_s": 60,
+    # The full Map agent; with the cooler broken the box stays far from its target, so the agent's own stability check
+    # would call it "not stable" forever: own_stability_check False with use_messages (no Temperature agent here, so
+    # no message ever puts it on hold) treats the box as stable. The analyst runs after the run (real_run.py).
+    "switches": {"own_stability_check": False, "use_messages": True, "use_analyst": False},
+    "human_mode": "off",           # the agent may measure, check and focus on its own; box writes are refused anyway
+    "fake_hardware": None,         # None: the fake SLM and camera on a machine that is not Windows
+    "out_dir": "results/real_box/agent_runs",
+    "fake_out_dir": "results/hardware_test_fake/agent_runs",   # fake runs (not committed)
+    # Stand-in box and room for home tests (--fake): read-only, values like the lab on 2026-11-27
+    "stand_in_box_C": 22.4,
+    "stand_in_target_C": 20.0,
+    "stand_in_room_C": 20.6,
+    "stand_in_probe_C": 21.3,
+    # The fake sample drifts in fake runs, so maps go stale as on the real setup [estimate: the real reference frames'
+    # correlation 0.9 after ~150 s and 0.5 after ~450 s, 2026-11-27]
+    "fake_drift_tau_s": 1500,
 }
 
 DRIFT_RUN = {
@@ -374,6 +405,9 @@ REAL_BOX = {
     # Write path of the box web API on the host of BOX_URL, JSON {"target": T} (real_lab/lab.py) [source: box web page,
     # 2026-11-26]. The box also has POST /api/pid {"kp", "ki", "kd"}, not used here, and no on/off endpoint.
     "target_path": "/api/set",
+    # The box is only read while its cooler is broken: set_target / set_control raise ReadOnlyError, SafeLab reports a
+    # refused action [source: lab, 2026-11-27]
+    "read_only": True,
     # No off switch on the box: "control off" sets this target, above the box temperature, so the cooler stays idle
     # (PWM 0); "control on" sets the remembered target back.
     "off_target_C": LAB_LIMITS["target_max_C"],

@@ -109,6 +109,7 @@ internet; `"rules"` gives the old rules notes).
 Real box (the Mac must be on the lab Wi-Fi; set `BOX_URL` and `ROOM_URL` in `.env` first; stop the logger with Ctrl+C):
 
     python -m real_lab.logger                                             # writes results/real_box/test_<date>_<time>.csv
+    python -m agents.map_agent.real_run     # lab PC: the Map agent with Gemini on the real optics, 30 min (--brain rules: baseline)
     python -m real_lab.hardware_test        # lab PC: SLM + camera check (laser by hand, goggles); --fake anywhere
     python -m real_lab.focus_test           # lab PC: maps and unclipped focus for several grids and L (optics only, box untouched)
     python -m real_lab.focus_test --long --phase-scale 0.95   # also grid 8 with L = 24 N, and grid 4 with the SLM phase x0.95
@@ -141,6 +142,31 @@ Real box (the Mac must be on the lab Wi-Fi; set `BOX_URL` and `ROOM_URL` in `.en
   terminal the human answers y/n within `HUMAN["timeout_s"]` (no answer = refused, the lab keeps its state). Every
   proposal, approval and refusal is a note with the actor "human". The per-step focus photo, the thermometer reads and
   the monitor's map check are observations, not planned actions, so they do not wait.
+
+## The real AI test
+
+`agents/map_agent/real_run.py` runs the Map agent (the same code as in the simulation) on the real optics: real SLM,
+camera and laser through `SafeLab(RealLab)`, the box and room only read (`REAL_BOX["read_only"]`: with the cooler broken
+every box write is refused). Every `step_s` (30 s) one focus photo at point 27; the agent's loop every
+`check_every_s` (60 s: the real sample decorrelates within minutes, not the 30–120 min the simulation assumed) and on
+watchdog alarms; grid 8, `map_L_ratio` 8 (set it from the focus test). Settings in `REAL_AGENT_RUN`. With the cooler
+broken the box stays far from its target, so the agent's own stability check is off (`own_stability_check` False with
+`use_messages`; there is no Temperature agent, so the box counts as stable). Everything goes into the lab database under
+`real_agent_<brain>_<date_time>`; one line per step is printed; Ctrl+C stops cleanly (SLM blanked, both devices closed).
+Afterwards the data analyst and the Scientist (same brain) review the run, and steps.csv, usage.json (AI calls and
+tokens), the reports and a plot (η over time with maps and checks, the checks, the temperatures) are saved in
+`results/real_box/agent_runs/<run name>/`. The brain is Gemini (`gemini-3.5-flash-lite`, free tier); a quota (429) or
+access (403) error falls back to the rules with a warning note, never a crash.
+
+On the lab PC (the laser is switched on by hand; goggles):
+
+    git pull
+    python -m agents.map_agent.real_run                          # the AI run, 30 min (Gemini)
+    python -m agents.map_agent.real_run --brain rules            # the rules baseline, 30 min
+    python -m agents.map_agent.real_run --duration_s 900         # shorter, 15 min
+
+At home: `python -m agents.map_agent.real_run --fake --brain fake --duration_s 120` (fake SLM and camera with a slowly
+drifting fake sample, a read-only stand-in box and room on 127.0.0.1, no network).
 
 ## The MCP server
 

@@ -32,7 +32,7 @@ from urllib.parse import urljoin
 import numpy as np
 
 from agents.core.lab_api import SETTINGS as SIM
-from agents.core.lab_api import Lab, LabError
+from agents.core.lab_api import Lab, LabError, ReadOnlyError
 from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
@@ -177,8 +177,14 @@ class RealLab(Lab):
         """POST {"target": T} to target_path."""
         self._request(urljoin(self.box_url, self.s["target_path"]), {"target": T})
 
+    def _writable(self, what: str) -> None:
+        """ReadOnlyError if the box is read-only (REAL_BOX read_only)."""
+        if self.s["read_only"]:
+            raise ReadOnlyError(f"{what} refused: box is read-only: cooler broken (REAL_BOX read_only)")
+
     def set_target(self, T: float) -> None:
-        """New box target in C (POST to target_path); remembered for set_control(True)."""
+        """New box target in C (POST to target_path); remembered for set_control(True). Refused if read-only."""
+        self._writable(f"set_target({T:g})")
         self._post_target(T)
         self.target = T
         self._log(f"set_target {T:g}")
@@ -186,7 +192,9 @@ class RealLab(Lab):
 
     def set_control(self, on: bool) -> None:
         """Control off: target off_target_C (the cooler stays idle), the last target is kept; on: the last target back.
-        Without a known target (none set and the box already at off_target_C) switching on raises LabError."""
+        Without a known target (none set and the box already at off_target_C) switching on raises LabError. Refused
+        if the box is read-only."""
+        self._writable(f"set_control({on})")
         if self.target is None:
             current = float(self._box()["target"])
             if current != self.s["off_target_C"]:
@@ -236,6 +244,10 @@ class RealLab(Lab):
 
     def __exit__(self, *exc):
         self.close()
+
+    def slm_temperature(self) -> float | None:
+        """The SLM temperature in C (None while the SLM is not open)."""
+        return None if self._slm is None else float(self._slm.temperature())
 
     def _patterns(self, n: int) -> np.ndarray:
         """n random phase patterns (n x N), quantized to the SLM's gray levels."""
@@ -303,26 +315,29 @@ class RealLab(Lab):
         self._record(t_start, "check_map", {}, self.last_check)
         return self.last_check
 
-    def _light(self) -> float:
-        """Mean light of the reference image above the dark level (a blank SLM image: no light) at the current
-        shutter, in counts."""
+    def _light(self) -> tuple[float, float]:
+        """(Mean light of the reference image above the dark level, the dark level: the mean of a blank SLM image,
+        no light) at the current shutter, in counts."""
         reference = hardware.measure(self._slm, self._camera, hardware.reference_frame(self.hw))
-        dark = hardware.measure(self._slm, self._camera, np.zeros(self._slm.shape, dtype=np.uint8))
-        return float(reference.mean() - dark.mean())
+        dark = float(hardware.measure(self._slm, self._camera, np.zeros(self._slm.shape, dtype=np.uint8)).mean())
+        return float(reference.mean()) - dark, dark
 
-    def _linear(self, divisor: int) -> tuple[bool, float]:
+    def _linear(self, divisor: int) -> tuple[bool, float, float]:
         """Once per session per divisor (called at the reduced shutter): is the light at shutter / divisor 1 / divisor
-        of the light at the normal shutter, within linearity_tolerance? Returns (linear, ratio * divisor)."""
+        of the light at the normal shutter, within linearity_tolerance? Returns (linear, ratio * divisor, dark level
+        at that shutter in counts)."""
         if divisor not in self._linearity:
-            ratio = self._light() / self._light_normal
-            self._linearity[divisor] = (abs(ratio * divisor - 1) <= self.hw["linearity_tolerance"], ratio * divisor)
+            light, dark = self._light()
+            ratio = light / self._light_normal
+            self._linearity[divisor] = (abs(ratio * divisor - 1) <= self.hw["linearity_tolerance"], ratio * divisor, dark)
         return self._linearity[divisor]
 
     def focus(self, point: int) -> float:
         """Focus on camera point `point` with the map; returns eta = I[point] / background, the background being the
         mean output over focus_n_background random patterns at the normal shutter (once per map). A focus pixel at 255
         (clipped) is retaken at shutter / divisor (focus_shutter_divisors) until it is below focus_max_count, then eta =
-        count * divisor / background, if the camera is linear at that shutter (checked once per session); otherwise eta
+        ((count - dark) * divisor + dark) / background (only the light scales with the shutter, not the camera's dark
+        level, measured with a blank SLM image), if the camera is linear at that shutter (checked once per session); otherwise eta
         is a lower bound (warning note). The normal shutter is restored. Details (also the clipped eta) in last_focus."""
         self._need_map()
         t_start = self.clock
@@ -334,11 +349,11 @@ class RealLab(Lab):
         count = float(self._show_and_read(E_focus)[0][0, point])
         normal = self._camera.s["shutter"]
         details = {"eta_clipped": count / self._background, "shutter": normal, "divisor": 1, "linear": None,
-                   "linearity": None, "lower_bound": False}
+                   "linearity": None, "dark": None, "lower_bound": False}
         eta = details["eta_clipped"]
         if count >= 255:
             if self._light_normal is None:
-                self._light_normal = self._light()
+                self._light_normal = self._light()[0]
             try:
                 for divisor in self.hw["focus_shutter_divisors"]:
                     hardware.set_exposure(self._slm, self._camera, max(1, round(normal / divisor)))
@@ -346,10 +361,10 @@ class RealLab(Lab):
                     details.update(shutter=self._camera.shutter, divisor=divisor)
                     if count < self.hw["focus_max_count"]:
                         break
-                details["linear"], details["linearity"] = self._linear(details["divisor"])
+                details["linear"], details["linearity"], details["dark"] = self._linear(details["divisor"])
             finally:
                 hardware.set_exposure(self._slm, self._camera, normal)
-            unclipped = count * details["divisor"] / self._background
+            unclipped = ((count - details["dark"]) * details["divisor"] + details["dark"]) / self._background
             if not details["linear"]:
                 details["lower_bound"] = True
                 self.note(f"focus {point}: the camera is not linear at shutter / {details['divisor']} (light ratio x "
@@ -415,7 +430,8 @@ if __name__ == "__main__":
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     state = LabState(":memory:")
-    lab = RealLab(state, "real_lab_test", box_url=f"{base}/api/status", room_url=f"{base}/room")
+    lab = RealLab(state, "real_lab_test", box_url=f"{base}/api/status", room_url=f"{base}/room",
+                  settings={"read_only": False})                  # the write tests below need a writable box
 
     reading = lab.get_temperature()
     print(f"get_temperature: {reading}")
@@ -428,6 +444,17 @@ if __name__ == "__main__":
     operator = SafeLab(lab, "operator")
     from config import LAB_LIMITS
     near_room = round(room["channels"][0]["latest"]["temperature"] - LAB_LIMITS["room_margin_C"] + 0.1, 6)
+    # The default box is read-only (cooler broken): a write is a refused action, nothing is sent, reading works.
+    read_only = RealLab(state, "real_lab_read_only", box_url=f"{base}/api/status", room_url=f"{base}/room")
+    posts_before = len([r for r in requests if r[0] == "POST"])
+    for name, args in [("set_target", (20.0,)), ("set_control", (False,))]:
+        try:
+            getattr(SafeLab(read_only, "operator"), name)(*args)
+            raise AssertionError(f"{name} on a read-only box must be refused")
+        except PermissionError as error:
+            print(f"read-only box, {name}: {error}")
+            assert "read-only" in str(error)
+    assert len([r for r in requests if r[0] == "POST"]) == posts_before and read_only.get_temperature()["kalman"] == 20.25
     operator.set_target(near_room)
     operator.set_control(True)
     posts = [(path, body) for kind, path, body in requests if kind == "POST"]
@@ -446,8 +473,8 @@ if __name__ == "__main__":
     assert lab.get_temperature()["target"] == near_room
     assert [a["args"] for a in state.query("SELECT args FROM actions WHERE action = 'set_control'")] == \
         ['{"on": true}', '{"on": false}', '{"on": true}']
-    warnings = state.query("SELECT actor, text FROM notes WHERE level = 'warning'")
-    assert len(warnings) == 1 and "can only cool" in warnings[0]["text"] and warnings[0]["actor"] == "operator"
+    warnings = state.query("SELECT actor, text FROM notes WHERE level = 'warning' AND text LIKE '%can only cool%'")
+    assert len(warnings) == 1 and warnings[0]["actor"] == "operator"
 
     # Box-only use never touches the SLM or camera; the optics without a map: a clear error.
     assert lab._slm is None and lab._camera is None, "box calls must not open the hardware"
@@ -465,7 +492,8 @@ if __name__ == "__main__":
     assert lab.clock - t0 >= 1.5 and len(rows) >= 2 and rows[-1]["target"] == near_room
 
     # Room unknown: the target vs room check is skipped with a note. Box down: LabError.
-    no_room = RealLab(state, "real_lab_test_no_room", box_url=f"{base}/api/status", room_url="")
+    no_room = RealLab(state, "real_lab_test_no_room", box_url=f"{base}/api/status", room_url="",
+                      settings={"read_only": False})
     SafeLab(no_room, "operator").set_target(25.0)
     assert state.query("SELECT text FROM notes WHERE text LIKE '%room temperature unknown%'")
     server.shutdown()
