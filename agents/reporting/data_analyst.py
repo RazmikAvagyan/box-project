@@ -403,12 +403,16 @@ def ai_findings(model, data: dict) -> tuple[list[dict], list[str]]:
             results[call["name"]] = json.loads(output)
             called.append(call["name"])
             messages.append(ToolMessage(output, tool_call_id=call["id"]))
-    text = reply.content if isinstance(reply.content, str) else json.dumps(reply.content)
+    # Some chat models (Gemini) answer with a list of content blocks: join their text parts.
+    content = reply.content
+    text = content if isinstance(content, str) else "".join(
+        part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
     start, end = text.find("{"), text.rfind("}")
     try:
         answer = json.loads(text[start:end + 1])["findings"]
     except (ValueError, KeyError, TypeError):
-        raise ValueError("bad JSON answer") from None
+        raise ValueError(f"bad JSON answer (content {type(content).__name__}, finish "
+                         f"{reply.response_metadata.get('finish_reason')}): {text[:300]!r}") from None
     found = {f["id"]: f for name in dict.fromkeys(called) for f in results[name]}
     texts = {}
     for item in answer:
@@ -636,6 +640,11 @@ if __name__ == "__main__":
     findings = analyze_run(state, run_id, "fake", [call("temperature"), answer([{"id": "temperature-1", "text": good_text}])])
     assert [f["text"] for f in findings] == [good_text if fid == "temperature-1" else f["text"] for fid, f in temp.items()]
     print(f"\nfake brain, only the temperature tool: {len(findings)} findings, AI text kept for temperature-1: {good_text!r}")
+    # Gemini's form: the answer as a list of content blocks (the JSON in a text block), not one string.
+    blocks = AIMessage(content=[{"type": "text", "text": answer([{"id": "temperature-1", "text": good_text}]).content}])
+    findings = analyze_run(state, run_id, "fake", [call("temperature"), blocks])
+    assert [f["text"] for f in findings if f["text"] == good_text] == [good_text]
+    print("fake brain, answer as a list of content blocks (Gemini): AI text kept")
     findings = analyze_run(state, run_id, "fake", [call("events"), call("lab_time"), answer([])])
     assert {f["kind"] for f in findings} >= {"cooler failure seen", "lab time total"} and \
         not any(f["kind"].startswith("share") for f in findings)

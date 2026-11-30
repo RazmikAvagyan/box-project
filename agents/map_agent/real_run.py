@@ -34,10 +34,12 @@ from agents.core import brain as brains
 from agents.core.human import Human
 from agents.core.state import LabState
 from agents.map_agent.loop import MapTask
+from agents.map_agent.safety import SafetyCheck
+from agents.map_agent.watchdog import Watchdog
 from agents.reporting import data_analyst, scientist
 from analysis import plots
 from config import REAL_AGENT_RUN as SETTINGS
-from config import REAL_BOX, STATE
+from config import HARDWARE, REAL_BOX, STATE
 from real_lab import stand_in
 from real_lab.hardware import FakeSLM
 from real_lab.lab import RealLab
@@ -51,8 +53,10 @@ def step_line(step: dict) -> str:
             f"room {fmt(step['room_C'], '.2f')} C  agent: {step['action']}")
 
 
-def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"]) -> Path:
-    """One run; returns its output folder."""
+def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"],
+        map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"]) -> Path:
+    """One run; returns its output folder. map_L_ratio and phase_scale: this run's map patterns per input and SLM
+    phase scale (the hardware settings passed to RealLab)."""
     s = SETTINGS
     fake_box = fake is True                              # --fake: the stand-in box and room on 127.0.0.1
     run_name = f"real_agent_{brain}_{datetime.now():%Y-%m-%d_%H-%M}" + ("_fake" if fake_box else "")
@@ -65,14 +69,20 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
     state = LabState(state_path)
     for key in brains.USAGE:
         brains.USAGE[key] = 0
-    hardware = {"slm_macro_grid": s["grid"], "map_L_ratio": s["map_L_ratio"],
+    hardware = {"slm_macro_grid": s["grid"], "map_L_ratio": map_L_ratio, "slm_phase_scale": phase_scale,
                 **({"fake_drift_tau_s": s["fake_drift_tau_s"]} if fake_box else {})}
     lab = RealLab(state, run_name, box_url, room_url, hardware_settings=hardware, fake_hardware=fake)
     task = MapTask(lab, state, brain, s["switches"], Human(s["human_mode"]), None, s["check_every_s"], s["focus_point"])
     lab.actor = task.name
+    # This run only: a shorter map gap for the fast real drift, no "box off target" alarm (box read only, not controlled)
+    if task.agent.safety is not None:                    # a helper switched off stays off
+        task.agent.safety = SafetyCheck(state, lab.run_id, {"min_map_gap_s": s["min_map_gap_s"]})
+    if task.agent.watchdog is not None:
+        task.agent.watchdog = Watchdog(state, lab.run_id, off=s["watchdog_off"])
     steps, kind = [], "real"
-    print(f"run {run_name}: brain {brain}, grid {s['grid']} (N {lab.N}), L = {s['map_L_ratio']} N, focus point "
-          f"{s['focus_point']} every {s['step_s']} s, check every {s['check_every_s']} s, {duration_s / 60:.0f} min. "
+    print(f"run {run_name}: brain {brain}, grid {s['grid']} (N {lab.N}), L = {map_L_ratio} N, phase scale "
+          f"{phase_scale:g}, focus point {s['focus_point']} every {s['step_s']} s, check every {s['check_every_s']} s, "
+          f"maps at least {s['min_map_gap_s']} s apart, alarms off: {', '.join(s['watchdog_off']) or 'none'}, {duration_s / 60:.0f} min. "
           "Laser is switched on by hand. Wear goggles. Ctrl+C stops the run.")
     try:
         task.start()                                     # opens the SLM and camera, warm-up, the first map
@@ -106,12 +116,16 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
         if server is not None:
             server.shutdown()
             server.server_close()
-    return finish(run_name, state, task, lab, steps, brain, duration_s, kind)
+    run_settings = {"map_L_ratio": map_L_ratio, "phase_scale": phase_scale, "grid": s["grid"], "focus_point": s["focus_point"],
+                    "check_every_s": s["check_every_s"], "min_map_gap_s": s["min_map_gap_s"],
+                    "watchdog_off": list(s["watchdog_off"])}
+    return finish(run_name, state, task, lab, steps, brain, duration_s, kind, run_settings)
 
 
 def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: list[dict], brain: str,
-           duration_s: float, kind: str) -> Path:
-    """Save the steps and the AI usage, run the data analyst and the Scientist's review, draw the plot."""
+           duration_s: float, kind: str, run_settings: dict | None = None) -> Path:
+    """Save the steps and the AI usage, run the data analyst and the Scientist's review, draw the plot. run_settings:
+    this run's settings (map_L_ratio, phase_scale, grid, ...), saved in summary.json."""
     out = Path(SETTINGS["fake_out_dir" if kind == "fake" else "out_dir"]) / run_name
     out.mkdir(parents=True, exist_ok=True)
     if steps:
@@ -136,7 +150,7 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
                "map_time_share_pct": 100 * float(sum(m["duration_s"] for m in maps)) / float(steps[-1]["t_s"])
                if steps else float("nan"),
                "ai_errors": usage["errors"], "input_tokens": usage["input_tokens"],
-               "output_tokens": usage["output_tokens"], "fallbacks": fallbacks}
+               "output_tokens": usage["output_tokens"], "fallbacks": fallbacks, **(run_settings or {})}
     (out / "usage.json").write_text(json.dumps({"map_agent_brain": brain, **usage}, indent=2))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"\nAI calls of the Map agent's brain: {usage['calls']} ({usage['errors']} failed), tokens in "
@@ -173,5 +187,8 @@ if __name__ == "__main__":
     parser.add_argument("--brain", default=SETTINGS["brain"], help='AI_BRAIN provider, "rules" or "fake"')
     parser.add_argument("--duration_s", type=float, default=SETTINGS["duration_s"])
     parser.add_argument("--fake", action="store_true", help="fake SLM and camera, stand-in box and room (any machine)")
+    parser.add_argument("--map_L_ratio", type=int, default=SETTINGS["map_L_ratio"], help="map patterns per input")
+    parser.add_argument("--phase_scale", type=float, default=HARDWARE["slm_phase_scale"], help="SLM phase scale")
     args = parser.parse_args()
-    run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"])
+    run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"], map_L_ratio=args.map_L_ratio,
+        phase_scale=args.phase_scale)

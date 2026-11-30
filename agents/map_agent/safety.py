@@ -18,8 +18,10 @@ from config import SAFETY as SETTINGS
 class SafetyCheck:
     """Rules every plan must pass."""
 
-    def __init__(self, state: LabState, run_id: int):
+    def __init__(self, state: LabState, run_id: int, settings: dict | None = None):
+        """settings: overrides of SAFETY for one run (e.g. the real run's min_map_gap_s)."""
         self.state, self.run_id = state, run_id
+        self.settings = {**SETTINGS, **(settings or {})}
 
     def map_time_last_hour(self, now: float) -> float:
         """Lab time (s) spent on measure_map that started in the last hour."""
@@ -29,7 +31,7 @@ class SafetyCheck:
 
     def why_not(self, name: str, obs: dict, now: float, planned_map_s: float) -> str | None:
         """The reason an action is refused, or None if it may run. planned_map_s: map time already allowed in this plan."""
-        s = SETTINGS
+        s = self.settings
         if name == "measure_map":
             if not obs["stable"]:
                 return "the box is not stable"
@@ -82,4 +84,10 @@ if __name__ == "__main__":
         print(f"{label:32} allowed {allowed}  {'; '.join(refusals)}")
         assert (allowed == plan and not refusals) if ok else (allowed == [] and len(refusals) == 1)
         state.close()
-    print("safety: each refusal case refuses, normal actions pass: ok")
+    # An override of min_map_gap_s (the real run's): a map 150 s ago blocks with the default, not with 120 s.
+    state, run_id = make_state([3450.0])
+    assert SafetyCheck(state, run_id).review([("measure_map", {})], stable, 3600.0)[0] == []
+    assert SafetyCheck(state, run_id, {"min_map_gap_s": 120}).review([("measure_map", {})], stable, 3600.0)[0] == \
+        [("measure_map", {})]
+    state.close()
+    print("safety: each refusal case refuses, normal actions pass, min_map_gap_s override works: ok")

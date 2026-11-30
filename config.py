@@ -356,6 +356,11 @@ REAL_AGENT_RUN = {
     # no message ever puts it on hold) treats the box as stable. The analyst runs after the run (real_run.py).
     "switches": {"own_stability_check": False, "use_messages": True, "use_analyst": False},
     "human_mode": "off",           # the agent may measure, check and focus on its own; box writes are refused anyway
+    # s, SAFETY min_map_gap_s in this run only: with the real drift (reference correlation 0.9 after ~150 s) the
+    # simulation's 240 s kept a stale map up to 4 min; 120 s = two map checks [estimate]
+    "min_map_gap_s": 120,
+    # Watchdog alarms switched off in this run only: the box is read only and not controlled, so it stays off target
+    "watchdog_off": ("box off target",),
     "fake_hardware": None,         # None: the fake SLM and camera on a machine that is not Windows
     "out_dir": "results/real_box/agent_runs",
     "fake_out_dir": "results/hardware_test_fake/agent_runs",   # fake runs (not committed)

@@ -2,7 +2,7 @@
 watchdog.py - plain-code alarms for the Map agent, read only from the lab database (no lab time).
 
 Watchdog(state, run_id).check(now) looks at the thermometer, map and focus rows and returns the
-alarms that fire now; each alarm fires at most once per alarm_cooldown_s. `active` holds every
+alarms that fire now (alarms named in `off` never fire, e.g. "box off target" while the box is only read); each alarm fires at most once per alarm_cooldown_s. `active` holds every
 alarm condition that is true right now (also those in cooldown). The agent never sees the true
 temperature, so a cooler failure shows up only as "cooler at full power" and "box off target".
 """
@@ -33,8 +33,8 @@ def last_map_time(state: LabState, run_id: int, before_s: float | None = None) -
 class Watchdog:
     """Alarms from the database rows of one run."""
 
-    def __init__(self, state: LabState, run_id: int):
-        self.state, self.run_id = state, run_id
+    def __init__(self, state: LabState, run_id: int, off: tuple[str, ...] = ()):
+        self.state, self.run_id, self.off = state, run_id, tuple(off)
         self.last_fired = {}         # alarm -> lab time it last fired
         self.active = []
 
@@ -81,7 +81,7 @@ class Watchdog:
             ref = [r["eta"] for r in focus if r["t_s"] < t_map + s["eta_ref_s"]]
             if ref and focus and focus[-1]["t_s"] >= t_map + s["eta_ref_s"] and focus[-1]["eta"] < s["eta_drop_share"] * np.mean(ref):
                 alarms.append("focus dropped")
-        return alarms
+        return [a for a in alarms if a not in self.off]
 
     def check(self, now: float) -> list[str]:
         """The alarms that fire at lab time now: true now and not fired in the last alarm_cooldown_s."""
@@ -150,4 +150,12 @@ if __name__ == "__main__":
     fired = [now for now in range(60, 1801, 60) if dog.check(now)]
     print(f"{'cooldown (sensor stuck 30 min)':34} fired at {fired}, active {dog.active}")
     assert fired == [60, 60 + s["alarm_cooldown_s"], 60 + 2 * s["alarm_cooldown_s"]]
-    print("watchdog: each alarm once, none on normal rows, cooldown kept: ok")
+    # An alarm switched off never fires; the others still do.
+    rows, _ = cases["cooler at full power"]
+    state, run_id = make_run(**rows)
+    dog = Watchdog(state, run_id, off=("box off target",))
+    fired = [a for now in range(60, 1200, 60) for a in dog.check(now)]
+    print(f"{'cooler, box off target switched off':34} fired {fired}")
+    assert fired == ["cooler at full power", "temperature moved since map"], fired
+    state.close()
+    print("watchdog: each alarm once, none on normal rows, cooldown kept, switched-off alarm silent: ok")
