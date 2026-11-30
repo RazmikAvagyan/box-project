@@ -293,6 +293,18 @@ HARDWARE = {
     "out_grid": 8,                 # outputs per side: 48 / output_stride; M = out_grid^2 = 64 as in the simulation
     "min_light": 10.0,             # counts, a reference frame darker than this means no light on the camera [estimate:
                                    # blank SLM ~2, grating ~62 on the lab PC, 2026-11-27]
+    "map_L_ratio": 8,              # RealLab measure_map takes L = map_L_ratio * N patterns (8 as in the simulation;
+                                   # the real maps' holdout check still rises steeply with more patterns, 2026-11-30)
+    "slm_phase_scale": 1.0,        # phase written to the SLM = scale * phase (to test a LUT that is not exactly 2 pi at
+                                   # 256 gray levels; 0.95 fitted slightly better offline, 2026-11-30) [estimate]
+    # Focus without clipping (RealLab.focus): a focus pixel at 255 is retaken at shutter / divisor until it is below
+    # focus_max_count; eta = count * divisor / background. Once per session per divisor the camera's linearity is
+    # checked (dark-subtracted reference means at both shutters within linearity_tolerance of 1 / divisor).
+    "focus_shutter_divisors": [2, 4, 8, 16],
+    "focus_max_count": 230,        # counts, a focus pixel below this is not clipped [estimate]
+    "linearity_tolerance": 0.10,   # relative [estimate]
+    "focus_test_dir": "results/real_box/maps/focus_test",             # real_lab/focus_test.py
+    "fake_focus_test_dir": "results/hardware_test_fake/focus_test",   # the same with the fake devices (not committed)
     "pattern_seed": 0,             # random SLM patterns of RealLab (one generator for the whole lab)
     "ggs_seed": 1,                 # GGS random starts of RealLab
     "maps_dir": "results/real_box/maps",               # measure_map saves E_in, I, X_est, reference frame there

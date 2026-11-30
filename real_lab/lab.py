@@ -77,6 +77,8 @@ class RealLab(Lab):
         self.rng = np.random.default_rng(self.hw["pattern_seed"])
         self.ggs_rng = np.random.default_rng(self.hw["ggs_seed"])
         self.X_est = self.map_time = self.last_check = self.last_eta = self._background = None
+        self.last_focus = None                     # details of the last focus (eta, clipped eta, shutter, linearity)
+        self._linearity, self._light_normal = {}, None   # per shutter divisor, once per session
         self._start = time.monotonic()
         self._room, self._room_t = None, -float("inf")
         self.state = state
@@ -245,7 +247,10 @@ class RealLab(Lab):
         grid, levels = self.hw["slm_macro_grid"], self.hw["slm_phase_levels"]
         I, saturated = np.empty((len(E_in), self.M)), np.empty(len(E_in))
         for k, row in enumerate(E_in):
-            values = optics.phase_to_gray(np.angle(row), levels).reshape(grid, grid)
+            phase = np.angle(row)
+            if self.hw["slm_phase_scale"] != 1.0:                   # a LUT test: phase scaled before the gray values
+                phase = np.mod(phase, 2 * np.pi) * self.hw["slm_phase_scale"]
+            values = optics.phase_to_gray(phase, levels).reshape(grid, grid)
             raw = hardware.measure(self._slm, self._camera, hardware.slm_frame(values, self.hw))
             I[k], saturated[k] = camera_outputs(raw, self.hw), np.mean(raw >= 255)
         return I, saturated
@@ -265,7 +270,7 @@ class RealLab(Lab):
         if reference.mean() < self.hw["min_light"]:
             raise hardware.HardwareError(f"no light on the camera: laser off, beam blocked or box open? (reference "
                                          f"mean {reference.mean():.1f} < {self.hw['min_light']:g})")
-        E_in = self._patterns(SIM["L_ratio"] * self.N)                                  # (L x N)
+        E_in = self._patterns(self.hw["map_L_ratio"] * self.N)                          # (L x N)
         I, saturated = self._show_and_read(E_in)                                       # (L x M)
         t0 = time.perf_counter()
         X_est, info = ggs.recover(E_in, optics.amplitude(I), self.ggs_rng, max_iter=SIM["max_iter"], tol=SIM["tol"],
@@ -298,26 +303,70 @@ class RealLab(Lab):
         self._record(t_start, "check_map", {}, self.last_check)
         return self.last_check
 
+    def _light(self) -> float:
+        """Mean light of the reference image above the dark level (a blank SLM image: no light) at the current
+        shutter, in counts."""
+        reference = hardware.measure(self._slm, self._camera, hardware.reference_frame(self.hw))
+        dark = hardware.measure(self._slm, self._camera, np.zeros(self._slm.shape, dtype=np.uint8))
+        return float(reference.mean() - dark.mean())
+
+    def _linear(self, divisor: int) -> tuple[bool, float]:
+        """Once per session per divisor (called at the reduced shutter): is the light at shutter / divisor 1 / divisor
+        of the light at the normal shutter, within linearity_tolerance? Returns (linear, ratio * divisor)."""
+        if divisor not in self._linearity:
+            ratio = self._light() / self._light_normal
+            self._linearity[divisor] = (abs(ratio * divisor - 1) <= self.hw["linearity_tolerance"], ratio * divisor)
+        return self._linearity[divisor]
+
     def focus(self, point: int) -> float:
         """Focus on camera point `point` with the map; returns eta = I[point] / background, the background being the
-        mean output over focus_n_background random patterns (once per map). A saturated focus frame gives a warning
-        note (eta is then too low)."""
+        mean output over focus_n_background random patterns at the normal shutter (once per map). A focus pixel at 255
+        (clipped) is retaken at shutter / divisor (focus_shutter_divisors) until it is below focus_max_count, then eta =
+        count * divisor / background, if the camera is linear at that shutter (checked once per session); otherwise eta
+        is a lower bound (warning note). The normal shutter is restored. Details (also the clipped eta) in last_focus."""
         self._need_map()
         t_start = self.clock
         self.open_hardware()
-        levels = self.hw["slm_phase_levels"]
         if self._background is None:
             I_background, _ = self._show_and_read(self._patterns(OPTICS["focus_n_background"]))
             self._background = float(I_background.mean())
-        I, saturated = self._show_and_read(metrics.focus_pattern(self.X_est, point, quantize=True, levels=levels))
-        self.last_eta = float(metrics.enhancement(I, point, self._background)[0])
-        self._log(f"focus {point} eta {self.last_eta:.1f}")
-        if saturated[0] > 0:
-            self.note(f"focus {point}: {100 * saturated[0]:.1f} % of the camera pixels saturated, eta "
-                      f"{self.last_eta:.1f} is a lower bound", level="warning")
+        E_focus = metrics.focus_pattern(self.X_est, point, quantize=True, levels=self.hw["slm_phase_levels"])
+        count = float(self._show_and_read(E_focus)[0][0, point])
+        normal = self._camera.s["shutter"]
+        details = {"eta_clipped": count / self._background, "shutter": normal, "divisor": 1, "linear": None,
+                   "linearity": None, "lower_bound": False}
+        eta = details["eta_clipped"]
+        if count >= 255:
+            if self._light_normal is None:
+                self._light_normal = self._light()
+            try:
+                for divisor in self.hw["focus_shutter_divisors"]:
+                    hardware.set_exposure(self._slm, self._camera, max(1, round(normal / divisor)))
+                    count = float(self._show_and_read(E_focus)[0][0, point])
+                    details.update(shutter=self._camera.shutter, divisor=divisor)
+                    if count < self.hw["focus_max_count"]:
+                        break
+                details["linear"], details["linearity"] = self._linear(details["divisor"])
+            finally:
+                hardware.set_exposure(self._slm, self._camera, normal)
+            unclipped = count * details["divisor"] / self._background
+            if not details["linear"]:
+                details["lower_bound"] = True
+                self.note(f"focus {point}: the camera is not linear at shutter / {details['divisor']} (light ratio x "
+                          f"divisor {details['linearity']:.2f}); eta {eta:.1f} is a lower bound", level="warning")
+            elif count >= self.hw["focus_max_count"]:
+                eta, details["lower_bound"] = unclipped, True
+                self.note(f"focus {point}: still {count:.0f} counts at shutter / {details['divisor']}; eta {eta:.1f} "
+                          "is a lower bound", level="warning")
+            else:
+                eta = unclipped
+        self.last_eta = float(eta)
+        self.last_focus = {"eta": self.last_eta, **details}
+        self._log(f"focus {point} eta {self.last_eta:.1f} (clipped {details['eta_clipped']:.1f}, shutter / "
+                  f"{details['divisor']})")
         if self.state is not None:
             self.state.add_focus(self.run_id, t_start, point, self.last_eta)
-        self._record(t_start, "focus", {"point": point}, self.last_eta)
+        self._record(t_start, "focus", {"point": point}, self.last_focus)
         return self.last_eta
 
 
@@ -440,13 +489,20 @@ if __name__ == "__main__":
                 check = optic.check_map()
                 eta = optic.focus(9) if grid == 4 else None
                 eta_grid_4 = eta if grid == 4 else eta_grid_4
-                L = SIM["L_ratio"] * optic.N
+                L = optic.hw["map_L_ratio"] * optic.N
                 print(f"fake optics, grid {grid}: N {optic.N}, M {optic.M}, L {L}: measure_map {result['lab_time_s']:.1f} s "
                       f"(GGS {result['compute_time_s']:.1f} s, {result['n_iter']} iterations, "
                       f"{result['saturated_pct']:.2f} % saturated), check_map {check:.3f}"
-                      + ("" if eta is None else f", focus(9) eta {eta:.1f}"))
+                      + ("" if eta is None else f", focus(9) eta {eta:.1f} (clipped {optic.last_focus['eta_clipped']:.1f}, "
+                                                f"shutter / {optic.last_focus['divisor']}, linearity "
+                                                f"{optic.last_focus['linearity']:.3f})"))
                 assert check > 0.5 and (eta is None or eta > 1)
                 assert optic._slm is not None
+                if grid == 4:
+                    # The fake focus pixel clips at 255: retaken at a lower shutter, linear, the normal shutter restored.
+                    f = optic.last_focus
+                    assert f["divisor"] > 1 and f["linear"] and not f["lower_bound"] and eta > f["eta_clipped"]
+                    assert optic._camera.shutter == optic.hw["shutter"]
             assert optic._slm is None, "closed by the context manager"
         maps = sorted(Path(tmp).glob("*.npz"))
         saved = np.load(maps[0])

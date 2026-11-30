@@ -739,6 +739,100 @@ def plot_kalman_summary(
     return _save(fig, path)
 
 
+def plot_focus_test(table: dict[str, np.ndarray], path: str | Path, title: str) -> Path:
+    """Focus test of the real maps (real_lab/focus_test.py columns, one row per run and point): left, eta vs N
+    (unclipped filled, clipped hollow; squares for a scaled SLM phase) with pi/4 N + 1, log scales; right, check_map
+    (right after the map, and after the focus test, dashed) vs map_L_ratio, one line per grid."""
+    fig, (ax_e, ax_c) = plt.subplots(1, 2, figsize=FIGSIZE, layout="constrained")
+    fig.suptitle(title)
+    ratios = sorted(set(table["L_ratio"]))
+    colors = dict(zip(ratios, plt.rcParams["axes.prop_cycle"].by_key()["color"]))
+    for i, ratio in enumerate(ratios):
+        for scaled in (False, True):
+            rows = (table["L_ratio"] == ratio) & ((table["phase_scale"] != 1.0) == scaled)
+            if not rows.any():
+                continue
+            jitter = 1 + 0.04 * (i - (len(ratios) - 1) / 2)
+            marker = "s" if scaled else "o"
+            ax_e.plot(table["N"][rows] * jitter, table["eta"][rows], marker, color=colors[ratio], linestyle="none")
+            ax_e.plot(table["N"][rows] * jitter, table["eta_clipped"][rows], marker, color=colors[ratio],
+                      markerfacecolor="none", linestyle="none")
+        ax_e.plot([], [], "o", color=colors[ratio], label=f"L = {ratio:g} N")
+    N = np.geomspace(max(table["N"].min() / 1.5, 1), table["N"].max() * 1.5, 50)
+    ax_e.plot(N, np.pi / 4 * (N - 1) + 1, color="gray", linestyle="--", label="π/4 (N - 1) + 1 (theory)")
+    ax_e.plot([], [], "o", color="gray", label="unclipped η (filled)")
+    ax_e.plot([], [], "o", color="gray", markerfacecolor="none", label="clipped η (hollow)")
+    if (table["phase_scale"] != 1.0).any():
+        ax_e.plot([], [], "s", color="gray", label=f"phase x{table['phase_scale'][table['phase_scale'] != 1.0][0]:.2f}")
+    ax_e.set_xscale("log")
+    ax_e.set_yscale("log")
+    ax_e.set_xlabel("SLM inputs N")
+    ax_e.set_ylabel("focus enhancement η")
+    for grid in sorted(set(table["grid"])):
+        rows = (table["grid"] == grid) & (table["phase_scale"] == 1.0) & (table["point"] == table["point"].min())
+        if rows.any():
+            line, = ax_c.plot(table["L_ratio"][rows], table["check"][rows], marker="o", label=f"grid {grid:g}")
+            ax_c.plot(table["L_ratio"][rows], table["check_again"][rows], marker="o", linestyle="--",
+                      color=line.get_color(), label=f"grid {grid:g}, after the focus test")
+    ax_c.set_xlabel("patterns per input (map_L_ratio)")
+    ax_c.set_ylabel("check_map")
+    for ax in (ax_e, ax_c):
+        ax.grid(alpha=GRID_ALPHA)
+        ax.legend(fontsize=7, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    return _save(fig, path)
+
+
+def plot_map_quality(results: dict[int, dict], scales: np.ndarray, point: int, path: str | Path, title: str) -> Path:
+    """Map quality per grid (grid -> analysis.map_quality numbers), four panels: holdout check vs the share of
+    patterns used for the fit (with the constant-light term as an open marker, the measured check_map as a cross);
+    holdout check vs the phase scale; the eta each map promises at its 64 outputs (dots; the median with the
+    uncontrolled light as a bar) vs the measured eta at `point` (star), pi/4 N (dashed) and the saturation limit
+    255 / mean output (dotted), on a log scale; per-output holdout correlation vs the output's mean intensity."""
+    fig, axes = plt.subplots(2, 2, figsize=(FIGSIZE[0], 1.6 * FIGSIZE[1]), layout="constrained")
+    fig.suptitle(title)
+    (ax_h, ax_s), (ax_e, ax_o) = axes
+    colors = dict(zip(results, plt.rcParams["axes.prop_cycle"].by_key()["color"]))
+    for i, (grid, r) in enumerate(results.items()):
+        c, label = colors[grid], f"grid {grid} (N {r['N']})"
+        ax_h.plot([50, 75], [r["check_0.5"], r["check_0.75"]], marker="o", color=c, label=label)
+        ax_h.plot([75], [r["check_const"]], marker="o", markerfacecolor="none", markersize=10, color=c)
+        ax_h.plot([100], [r["check_meas"]], marker="x", markersize=9, color=c)
+        ax_s.plot(scales, r["scale_checks"], marker="o", color=c, label=label)
+        x = np.full(len(r["eta_pred"]), i) + np.linspace(-0.15, 0.15, len(r["eta_pred"]))
+        ax_e.plot(x, r["eta_pred"], ".", color=c, alpha=0.5)
+        ax_e.plot([i - 0.25, i + 0.25], [np.median(r["eta_pred_const"])] * 2, color=c, linewidth=3)
+        ax_e.plot([i], [r["eta_meas"]], "*", markersize=14, color=c, markeredgecolor="black")
+        ax_e.plot([i - 0.3, i + 0.3], [r["eta_theory"]] * 2, color="gray", linestyle="--")
+        ax_e.plot([i - 0.3, i + 0.3], [r["eta_saturation"]] * 2, color="black", linestyle=":", linewidth=2)
+        ax_o.plot(r["mean_I"], r["per_output"], ".", color=c, label=label)
+    ax_h.plot([], [], "x", color="gray", label="check_map on the lab PC (100 %)")
+    ax_h.plot([], [], "o", color="gray", markerfacecolor="none", markersize=10, label="75 % with constant light")
+    ax_h.set_xlabel("patterns used for the fit (%)")
+    ax_h.set_ylabel("holdout prediction correlation")
+    ax_s.set_xlabel("phase scale (phase = scale · 2π g / 256)")
+    ax_s.set_ylabel("holdout prediction correlation")
+    ax_e.set_xticks(range(len(results)))
+    ax_e.set_xticklabels([f"grid {g}" for g in results])
+    ax_e.set_yscale("log")
+    ax_e.set_ylabel("focus enhancement η")
+    ax_o.set_xscale("log")
+    ax_o.set_xlabel("mean intensity of the output (counts)")
+    ax_o.set_ylabel("holdout correlation of the output")
+    for ax in axes.ravel():
+        ax.grid(alpha=GRID_ALPHA)
+    for ax in (ax_h, ax_s, ax_o):
+        ax.legend(fontsize=8, loc="lower right")
+    for style, name in [(dict(marker=".", linestyle="none", alpha=0.6), "promised by the map (64 outputs)"),
+                        (dict(linewidth=3), "the same, median with uncontrolled light"),
+                        (dict(marker="*", linestyle="none", markersize=12, markeredgecolor="black"),
+                         f"measured at point {point}"),
+                        (dict(linestyle="--"), "π/4 N + 1 (theory)"),
+                        (dict(linestyle=":", linewidth=2, color="black"), "saturation limit 255 / mean output")]:
+        ax_e.plot([], [], **{"color": "gray", **style}, label=name)
+    ax_e.legend(fontsize=8, loc="upper left")
+    return _save(fig, path)
+
+
 def plot_drift_runs(runs: dict[str, dict], path: str | Path, title: str) -> Path:
     """Stability runs of the real setup, one colour per run (label -> dict of (n,) arrays over "t_s"): the correlation of
     each reference frame to the run's first one, and the temperatures (SLM solid, box dashed, room dotted; box and room
@@ -872,6 +966,17 @@ if __name__ == "__main__":
                                  "PID b": {"Kalman": (hold["t_s"], hold["T_true"], hold["target"], hold["duty"] / 10.23)}},
                                 {"PID a": (10.0, 40.0), "PID b": (5.0, 30.0)}, out / "kalman_summary.png",
                                 "Kalman filter: same temperature, much calmer cooler"),
+            plot_focus_test({"grid": np.array([4.0, 4, 8]), "N": np.array([16.0, 16, 64]), "L_ratio": np.array([8.0, 16, 8]),
+                             "phase_scale": np.array([1.0, 1.0, 1.0]), "check": np.array([0.8, 0.85, 0.84]),
+                             "check_again": np.array([0.79, 0.84, 0.82]), "point": np.array([0.0, 0, 0]),
+                             "eta": np.array([10.0, 11, 40]), "eta_clipped": np.array([4.4, 4.4, 5.0])},
+                            out / "focus_test.png", "Focus test"),
+            plot_map_quality({4: {"N": 16, "check_0.5": 0.7, "check_0.75": 0.8, "check_const": 0.82, "check_meas": 0.81,
+                                  "scale_checks": np.linspace(0.7, 0.8, 3), "eta_pred": np.linspace(5, 12, 64),
+                                  "eta_pred_const": np.linspace(4, 10, 64), "eta_meas": 4.4, "eta_theory": 12.8,
+                                  "mean_I": np.linspace(5, 100, 64), "per_output": np.linspace(0.5, 0.9, 64),
+                                  "eta_saturation": 4.4}},
+                             np.array([0.9, 1.0, 1.1]), 27, out / "map_quality.png", "Map quality"),
             plot_drift_runs({"a": {"t_s": np.arange(5.0) * 10, "corr": np.linspace(1, 0.9, 5), "slm_C": np.full(5, 27.0)},
                              "b": {"t_s": np.arange(5.0) * 10, "corr": np.linspace(1, 0.95, 5), "slm_C": np.full(5, 27.2),
                                    "box_C": np.full(5, 22.0), "room_C": np.full(5, 20.6)}},

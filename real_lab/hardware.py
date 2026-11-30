@@ -210,6 +210,7 @@ class RealCamera:
 
     def __init__(self, s: dict = SETTINGS):
         self.s, self.cam, self.shape = s, None, (s["image_size_y"], s["image_size_x"])
+        self.shutter = s["shutter"]                               # the exposure now (set_shutter changes it)
 
     def __enter__(self):
         return self.open()
@@ -290,6 +291,18 @@ class RealCamera:
         """One frame as intensity (half size, the mean of the four polarizer sub-images)."""
         return intensity(self.grab())
 
+    def set_shutter(self, shutter: int) -> None:
+        """A new exposure: acquire off, shutter, acquire on, then the frame rate (the lab's order at open). The frames
+        after it are warm-up frames: use set_exposure(slm, camera, shutter), which drops them."""
+        try:
+            self.cam.acquire = False
+            self.cam.shutter = int(shutter)
+            self.cam.acquire = True
+            self.cam.frame_rate = self.s["frame_rate"]
+        except Exception as error:
+            raise HardwareError(f"camera shutter change failed: {type(error).__name__}: {error}") from error
+        self.shutter = int(shutter)
+
     def close(self) -> None:
         """Stop acquiring (safe to call twice)."""
         if self.cam is not None:
@@ -309,6 +322,7 @@ class FakeCamera:
         self.s, self.slm, self.shape, self.is_open = s, slm, (s["image_size_y"], s["image_size_x"]), False
         self.rng = np.random.default_rng(seed)
         self.grain = s["fake_grain_px"]                           # speckle grain: one random output per grain
+        self.shutter = s["shutter"]                               # light scales linearly with the exposure
         n_in, n_out = 16 * 16, (self.shape[0] // self.grain) * (self.shape[1] // self.grain)
         self.T = (self.rng.normal(size=(n_in, n_out)) + 1j * self.rng.normal(size=(n_in, n_out))) / np.sqrt(2 * n_in)
 
@@ -335,8 +349,13 @@ class FakeCamera:
         E_in = blocks.reshape(1, -1)                                  # (1 x N), row convention E_out = E_in @ T
         coarse = np.abs(E_in @ self.T).reshape(self.shape[0] // self.grain, self.shape[1] // self.grain) ** 2
         speckle = np.kron(coarse, np.ones((self.grain, self.grain)))  # grains of grain x grain pixels
-        frame = 200 * speckle / 3.0 + self.rng.normal(0, 1, self.shape) + 2
+        exposure = self.shutter / self.s["shutter"]
+        frame = exposure * 200 * speckle / 3.0 + self.rng.normal(0, 1, self.shape) + 2     # dark level 2 counts
         return np.clip(np.round(frame), 0, 255).astype(np.float32)
+
+    def set_shutter(self, shutter: int) -> None:
+        """A new exposure (the light in the frames scales with it, the dark level does not)."""
+        self.shutter = int(shutter)
 
     def grab_intensity(self) -> np.ndarray:
         """One frame as intensity (half size), as on the real camera."""
@@ -380,6 +399,12 @@ def measure(slm, camera, phase: np.ndarray) -> np.ndarray:
     if not camera.s["trigger"]:
         time.sleep(camera.s["settle_s"])
     return camera.grab()
+
+
+def set_exposure(slm, camera, shutter: int) -> None:
+    """Change the camera shutter and drop the warm-up frames (through measure(), so it also works with the trigger)."""
+    camera.set_shutter(shutter)
+    warm_up(slm, camera)
 
 
 def warm_up(slm, camera, n: int = SETTINGS["warmup_frames"]) -> None:
@@ -543,6 +568,10 @@ if __name__ == "__main__":
             assert cam.pio_ports[s["trigger_input"]].debounce_time == s["trigger_debounce"]
         else:
             assert vars(trigger) == {"enabled": False} and cam.pio_ports[s["trigger_input"]].debounce_time is None
+        before = len(cam.order)
+        camera.set_shutter(s["shutter"] // 4)
+        assert cam.order[before:] == [("acquire", False), ("shutter", s["shutter"] // 4), ("acquire", True),
+                                      ("frame_rate", s["frame_rate"])] and camera.shutter == s["shutter"] // 4
         camera.close()
         assert cam.acquire is False and camera.cam is None
     old_order = StandInCamera()
