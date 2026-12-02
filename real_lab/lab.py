@@ -15,7 +15,9 @@ polarization channel). The maths is the simulation's (ggs.recover, metrics.predi
 metrics.enhancement); lab times are the real wall-clock durations. A map is saved with its patterns, intensities,
 reference frame and SLM temperature in HARDWARE maps_dir (fake devices: fake_maps_dir). wait() uses the wall clock and writes a thermometer
 row to the lab database every STATE temperature_every_s, as the simulated lab does. truth() is None: nobody knows the
-true temperature of the real box. Box request failures raise LabError (a hardware error the team graph handles).
+true temperature of the real box. Box reads ride out short Wi-Fi dropouts (BoxReader: one retry, then the last good
+reading with a warning note, and no thermometer row for it); LabError (a hardware error the team graph handles) only
+after REAL_BOX max_box_misses misses in a row or without any good reading. Box writes are never retried.
 The self-test uses a stand-in web server on 127.0.0.1; it never contacts the box.
 """
 
@@ -53,6 +55,34 @@ def camera_outputs(raw: np.ndarray, s: dict = HARDWARE) -> np.ndarray:
     return points.ravel()
 
 
+class BoxReader:
+    """Box status reads that ride out short dropouts of the box Wi-Fi: a failed GET is retried once at once; if the
+    retry fails too, that is a miss: a warning, and the last good JSON is returned again. LabError only after
+    max_misses misses in a row, or when there was never a good reading."""
+
+    def __init__(self, get, max_misses: int, warn):
+        """get: () -> box JSON (raises LabError, OSError or ValueError on failure); warn: (text) -> None."""
+        self.get, self.max_misses, self.warn = get, max_misses, warn
+        self.last, self.misses = None, 0
+
+    def read(self) -> tuple[dict, bool]:
+        """(box JSON, fresh); fresh False: the last good JSON, reused after a miss."""
+        try:
+            try:
+                box = self.get()
+            except (LabError, OSError, ValueError):
+                box = self.get()
+        except (LabError, OSError, ValueError) as error:
+            self.misses += 1
+            if self.last is None or self.misses >= self.max_misses:
+                raise LabError((f"box read failed (no good reading yet): {error}" if self.last is None else
+                                f"box read missed {self.misses} times in a row (max_box_misses): {error}")) from error
+            self.warn(f"box read missed ({self.misses} in a row): {error}")
+            return self.last, False
+        self.last, self.misses = box, 0
+        return box, True
+
+
 class RealLab(Lab):
     """The real box (web API), room sensor, SLM and camera."""
 
@@ -86,6 +116,8 @@ class RealLab(Lab):
         self.run_id = None if state is None else state.start_run(run_name, 0, {"box_url": "BOX_URL from .env"})
         self.last_row_t = -float("inf")
         self.target = None                         # the last target set (restored by set_control(True))
+        self._box_reader = BoxReader(lambda: self._request(self.box_url), self.s["max_box_misses"],
+                                     lambda text: self.note(text, level="warning"))
 
     @property
     def clock(self) -> float:
@@ -93,7 +125,8 @@ class RealLab(Lab):
         return time.monotonic() - self._start
 
     def _request(self, url: str, body: dict | None = None) -> dict:
-        """GET (body None) or POST JSON to url; the parsed JSON answer ({} if empty). Raises LabError on failure."""
+        """GET (body None) or POST JSON to url; the parsed JSON answer ({} if empty). Raises LabError on failure
+        (never retried here: box reads go through BoxReader, writes are not repeated)."""
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, headers={"User-Agent": self.s["user_agent"],
                                                                   "Content-Type": "application/json"})
@@ -105,8 +138,8 @@ class RealLab(Lab):
         return json.loads(text) if text else {}
 
     def _box(self) -> dict:
-        """The box status JSON (temperature, filtered, target, duty, ...)."""
-        return self._request(self.box_url)
+        """The box status JSON (temperature, filtered, target, duty, ...); after a missed read the last good one."""
+        return self._box_reader.read()[0]
 
     def room(self) -> float | None:
         """Room temperature in C from the room sensor's case sensor (room_temp; the logger also saves its probe, which
@@ -130,9 +163,11 @@ class RealLab(Lab):
             self.state.commit()
 
     def _thermometer_row(self) -> None:
-        """A thermometer row (Kalman = the box's filtered value, raw, target, duty) in the lab database."""
-        box = self._box()
-        if self.state is not None:
+        """A thermometer row (Kalman = the box's filtered value, raw, target, duty) in the lab database; none after a
+        missed read (the reused reading is not written twice). last_row_t is set either way, so the box is not asked
+        again at once."""
+        box, fresh = self._box_reader.read()
+        if fresh and self.state is not None:
             self.state.add_temperature(self.run_id, self.clock, float(box["filtered"]), float(box["temperature"]),
                                        float(box["target"]), int(box["duty"]))
             self.state.commit()
@@ -410,9 +445,11 @@ if __name__ == "__main__":
     room = {"channels": [{"name": REAL_BOX["room_channel"], "latest": {
         "temperature": 21.4, "external_temperature": 21.0, "humidity": 40.0, "at": "2026-11-25T10:00:00Z"}}]}
     requests = []
+    flaky = {"timeouts": 0, "delay_s": 0.3}          # the next n status GETs get no answer within the client's timeout
 
     class StandInBox(BaseHTTPRequestHandler):
-        """GET /api/status and /room; POST {"target": T} to the target path changes the status; other POSTs get 404."""
+        """GET /api/status and /room; POST {"target": T} to the target path changes the status; other POSTs get 404.
+        While flaky["timeouts"] > 0 a status GET is answered by nothing (a box Wi-Fi dropout)."""
 
         def _send(self, body: dict) -> None:
             data = json.dumps(body).encode()
@@ -424,6 +461,10 @@ if __name__ == "__main__":
 
         def do_GET(self):
             requests.append(("GET", self.path, None))
+            if self.path == "/api/status" and flaky["timeouts"] > 0:
+                flaky["timeouts"] -= 1
+                time.sleep(flaky["delay_s"])
+                return
             self._send(box if self.path == "/api/status" else room)
 
         def do_POST(self):
@@ -504,18 +545,47 @@ if __name__ == "__main__":
     print(f"wait(1.5): {lab.clock - t0:.2f} s of wall clock, {len(rows)} thermometer rows")
     assert lab.clock - t0 >= 1.5 and len(rows) >= 2 and rows[-1]["target"] == near_room
 
-    # Room unknown: the target vs room check is skipped with a note. Box down: LabError.
+    # Box Wi-Fi dropout mid-wait: 3 reads in a row time out (each retried once at once, so 6 GETs without answer). The
+    # wait goes on, the 3 missed reads write no thermometer row, each gives a warning note; the next good read resets.
+    flaky_lab = RealLab(state, "real_lab_flaky", box_url=f"{base}/api/status", room_url="",
+                        settings={"timeout_s": 0.2})
+    flaky_lab.wait(1.0)
+    gets_before = sum(r[:2] == ("GET", "/api/status") for r in requests)
+    rows_query = "SELECT COUNT(*) AS n FROM temperatures WHERE run_id = ?"
+    rows_before = state.query(rows_query, (flaky_lab.run_id,))[0]["n"]
+    flaky["timeouts"] = 6
+    flaky_lab.wait(6.0)
+    gets = sum(r[:2] == ("GET", "/api/status") for r in requests) - gets_before
+    flaky_rows = state.query(rows_query, (flaky_lab.run_id,))[0]["n"] - rows_before
+    missed = [n["text"] for n in state.query("SELECT level, text FROM notes WHERE run_id = ? AND level = 'warning'",
+                                             (flaky_lab.run_id,))]
+    print(f"dropout: {gets} status GETs in the wait, {len(missed)} warnings ({missed[-1]}), "
+          f"{flaky_rows} thermometer rows in the wait, reader misses now {flaky_lab._box_reader.misses}")
+    assert flaky["timeouts"] == 0 and len(missed) == 3 and "box read missed (3 in a row)" in missed[-1]
+    assert flaky_lab._box_reader.misses == 0, "a good read resets the count"
+    assert flaky_rows == gets - 6, "one row per good read, none for the missed ones"
+
+    # Room unknown: the target vs room check is skipped with a note. Box down: the last good reading with a warning,
+    # LabError at max_box_misses misses in a row; a lab that never had a good reading raises at once.
     no_room = RealLab(state, "real_lab_test_no_room", box_url=f"{base}/api/status", room_url="",
                       settings={"read_only": False})
     SafeLab(no_room, "operator").set_target(25.0)
     assert state.query("SELECT text FROM notes WHERE text LIKE '%room temperature unknown%'")
     server.shutdown()
     server.server_close()
+    stale = 0
     try:
-        lab.get_temperature()
-        raise AssertionError("a dead box should raise LabError")
+        while True:
+            assert lab.get_temperature()["target"] == near_room, "the last good reading"
+            stale += 1
     except LabError as error:
-        print(f"box down: LabError ({error})")
+        print(f"box down: {stale} reused readings, then LabError ({error})")
+    assert stale == REAL_BOX["max_box_misses"] - 1
+    try:
+        RealLab(None, box_url=f"{base}/api/status", room_url="").get_temperature()
+        raise AssertionError("a box that never answered must raise")
+    except LabError as error:
+        print(f"box never answered: LabError ({error})")
     assert all(url.startswith("/") for _, url, _ in requests), "only the stand-in server was asked"
 
     # The optics with the fake SLM and camera (any machine): measure_map, check_map, focus, maps saved; again with

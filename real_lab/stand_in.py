@@ -2,7 +2,8 @@
 stand_in.py - a read-only stand-in for the box web API and the room server on 127.0.0.1, for runs at home.
 
 GET <base>/api/status gives box JSON (temperature, filtered, target, duty 0: the cooler is off) and GET <base>/room the
-room server JSON with the configured channel; every other request (any POST) gets 405. Never contacts a real address.
+room server JSON with the configured channel; every other request (any POST) gets 405. With server.box_down set, a
+box GET is closed without an answer (the box gone from the Wi-Fi; tests). Never contacts a real address.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ def start(box_C: float, target_C: float, room_C: float, probe_C: float) -> tuple
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/api/status" and self.server.box_down:
+                return                                   # closed without an answer
             body = {"/api/status": box, "/room": room}.get(self.path)
             if body is None:
                 self.send_response(404)
@@ -43,6 +46,7 @@ def start(box_C: float, target_C: float, room_C: float, probe_C: float) -> tuple
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.box_down = False
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     return server, f"{base}/api/status", f"{base}/room"
@@ -58,6 +62,12 @@ if __name__ == "__main__":
         raise AssertionError("a POST must be refused")
     except urllib.error.HTTPError as error:
         assert error.code == 405
+    server.box_down = True
+    try:
+        urllib.request.urlopen(box_url, timeout=2)
+        raise AssertionError("a box that is down must not answer")
+    except OSError as error:
+        print(f"box down: {error!r}")
     server.shutdown()
     server.server_close()
     print(f"stand-in box {status}, room channel {channels[0]['name']}: ok")

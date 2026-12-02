@@ -33,11 +33,11 @@ def to_image(values: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     return np.reshape(values, shape)
 
 
-def _save(fig: plt.Figure, path: str | Path) -> Path:
+def _save(fig: plt.Figure, path: str | Path, dpi: int = 150) -> Path:
     """Save fig as PNG at path (creating the folder), close it, and return the path."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.savefig(path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     return path
 
@@ -884,6 +884,37 @@ def plot_drift_runs(runs: dict[str, dict], path: str | Path, title: str) -> Path
     return _save(fig, path)
 
 
+def plot_drift_run(run: dict[str, np.ndarray], crossings: dict[float, float | None], path: str | Path, title: str,
+                   dpi: int = 150) -> Path:
+    """One stability run (dict of (n,) arrays: t_s, corr, slm_C, box_C, room_C; NaN rows skipped). Top: the correlation
+    of each frame to the first (dots and line), a grey line at 0, dashed lines at the crossings' levels with the time
+    (min) the run first drops below each (None: never). Bottom: SLM, box air (the box sensor) and room temperature, right axis
+    the SLM rise since the start. Time in min."""
+    fig, (ax_c, ax_t) = plt.subplots(2, 1, figsize=(FIGSIZE[0], 1.5 * FIGSIZE[1]), sharex=True, layout="constrained")
+    fig.suptitle(title)
+    t = run["t_s"] / 60.0
+    ax_c.plot(t, run["corr"], color="C0", linewidth=1.2, marker=".", markersize=4)
+    ax_c.axhline(0.0, color="grey", linewidth=1.0)
+    for level, t_cross in crossings.items():
+        ax_c.axhline(level, color="black", linewidth=1.0, linestyle="--")
+        ax_c.text(t[-1], level, f"{level:g} at {t_cross:.1f} min" if t_cross is not None else f"{level:g}: never",
+                  ha="right", va="bottom", fontsize=10, bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
+    ax_c.set_ylabel("correlation to the first frame")
+    for key, color, name in [("slm_C", "C3", "SLM"), ("box_C", "C0", "box air (sensor)"), ("room_C", "C2", "room")]:
+        ok = np.isfinite(run[key])
+        if ok.any():
+            ax_t.plot(t[ok], run[key][ok], color=color, linewidth=1.5, label=name)
+    slm_0 = run["slm_C"][np.isfinite(run["slm_C"])][0]
+    rise = ax_t.secondary_yaxis("right", functions=(lambda T: T - slm_0, lambda d: d + slm_0))
+    rise.set_ylabel("SLM rise since the start (°C)")
+    ax_t.set_ylabel("temperature (°C)")
+    ax_t.set_xlabel("time since the start of the run (min)")
+    ax_t.legend(loc="upper left", bbox_to_anchor=(1.12, 1.0), fontsize=10)
+    for ax in (ax_c, ax_t):
+        ax.grid(alpha=GRID_ALPHA)
+    return _save(fig, path, dpi)
+
+
 def plot_hardware_test(rows: dict[str, tuple[np.ndarray, np.ndarray]], path: str | Path, title: str,
                        names: tuple[str, str] = ("reference", "pattern")) -> Path:
     """Hardware test frames, one row per kind (e.g. "raw" (96, 96) and "intensity" (48, 48)): the two frames (names)
@@ -1012,6 +1043,9 @@ if __name__ == "__main__":
                              "b": {"t_s": np.arange(5.0) * 10, "corr": np.linspace(1, 0.95, 5), "slm_C": np.full(5, 27.2),
                                    "box_C": np.full(5, 22.0), "room_C": np.full(5, 20.6)}},
                             out / "drift_runs.png", "Drift runs"),
+            plot_drift_run({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, -0.1, 5), "slm_C": np.linspace(24, 25, 5),
+                            "box_C": np.full(5, 21.5), "room_C": np.array([20.5, np.nan, 20.5, 20.6, 20.6])},
+                           {0.5: 2.0, 0.1: None}, out / "drift_run.png", "Drift run"),
             plot_hardware_test({"raw": (np.full((96, 96), 20.0), np.random.default_rng(0).uniform(0, 255, (96, 96))),
                                 "intensity": (np.full((48, 48), 20.0), np.random.default_rng(1).uniform(0, 255, (48, 48)))},
                                out / "hardware_test.png", "Hardware test"),

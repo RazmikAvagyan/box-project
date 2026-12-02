@@ -387,6 +387,9 @@ DRIFT_RUN = {
     "read_timeout_s": 3,           # s, box and room GET requests (shorter than interval_s)
     "out_dir": "results/real_box/stability",
     "fake_out_dir": "results/hardware_test_fake/stability",   # with the fake devices (not committed)
+    # real_lab/plot_drift.py: one run's plot, saved after every drift.py run
+    "corr_levels": [0.5, 0.1],     # correlation levels marked (dashed) with the time the run first drops below them
+    "plot_dpi": 200,               # thesis size [estimate]
 }
 
 LAB_LIMITS = {
@@ -407,6 +410,9 @@ REAL_BOX = {
     "out_dir": "results/real_box",
     "duty_max": 1023,                                    # 10-bit PWM full scale [source: box web page]
     "timeout_s": 1.5,                                    # s, box request timeout (shorter than interval_s)
+    # box reads missed in a row (each after one retry) before a run stops with LabError; a miss reuses the last good
+    # reading. The box Wi-Fi sometimes misses one reply: on 2026-12-02 a single timeout stopped two agent runs [estimate]
+    "max_box_misses": 10,
     "room_timeout_s": 20,                                # s, room request timeout (the response holds 7 days of history)
     "print_every_s": 30,                                 # s, one status line this often
     # macOS CA bundle (the python.org Python has none of its own); elsewhere (e.g. Windows) None = the system default

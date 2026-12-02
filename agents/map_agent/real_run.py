@@ -6,8 +6,10 @@ temperatures only read (REAL_BOX read_only: box writes are refused). Every step_
 focus_point; its loop runs every check_every_s (and on a watchdog alarm) and decides with its brain (REAL_AGENT_RUN
 brain: an AI provider, or "rules" for the baseline). Everything goes into the lab database under the run name
 real_agent_<brain>_<date_time> (actions, AI decisions with their reasons, focus etas, maps, checks, thermometer rows, a
-step note with the SLM, box and room temperatures). One line per step is printed; Ctrl+C stops the run cleanly (SLM
-blanked and closed, camera closed) and the analysis still runs on what was recorded.
+step note with the SLM, box and room temperatures). One line per step is printed; Ctrl+C or an error (e.g. the box
+missing max_box_misses reads in a row) stops the run cleanly (SLM blanked and closed, camera closed) and the analysis
+still runs on what was recorded; summary.json says how it stopped (stopped_by "completed", "ctrl_c" or "error: ...")
+and the exit code is 1 after an error.
 
 Afterwards: the data analyst (same brain) on the run, the Scientist's review (same brain), and one plot (eta over time
 with the maps and checks, the checks, the temperatures), in results/real_box/agent_runs/<run name>/ (fake devices:
@@ -16,6 +18,7 @@ results/hardware_test_fake/agent_runs/), with steps.csv and usage.json (AI calls
 python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
 python -m agents.map_agent.real_run --brain rules          the rules baseline
 python -m agents.map_agent.real_run --fake --brain fake --duration_s 120   at home: fake devices, stand-in box, no network
+python -m agents.map_agent.real_run --test                 self-test: the stand-in box goes down mid-run (temp folders)
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -54,9 +59,9 @@ def step_line(step: dict) -> str:
 
 
 def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"],
-        map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"]) -> Path:
-    """One run; returns its output folder. map_L_ratio and phase_scale: this run's map patterns per input and SLM
-    phase scale (the hardware settings passed to RealLab)."""
+        map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"]) -> tuple[Path, str]:
+    """One run; returns (its output folder, how it stopped: "completed", "ctrl_c" or "error: ..."). map_L_ratio and
+    phase_scale: this run's map patterns per input and SLM phase scale (the hardware settings passed to RealLab)."""
     s = SETTINGS
     fake_box = fake is True                              # --fake: the stand-in box and room on 127.0.0.1
     run_name = f"real_agent_{brain}_{datetime.now():%Y-%m-%d_%H-%M}" + ("_fake" if fake_box else "")
@@ -79,7 +84,7 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
         task.agent.safety = SafetyCheck(state, lab.run_id, {"min_map_gap_s": s["min_map_gap_s"]})
     if task.agent.watchdog is not None:
         task.agent.watchdog = Watchdog(state, lab.run_id, off=s["watchdog_off"])
-    steps, kind = [], "real"
+    steps, kind, stopped_by = [], "real", "completed"
     print(f"run {run_name}: brain {brain}, grid {s['grid']} (N {lab.N}), L = {map_L_ratio} N, phase scale "
           f"{phase_scale:g}, focus point {s['focus_point']} every {s['step_s']} s, check every {s['check_every_s']} s, "
           f"maps at least {s['min_map_gap_s']} s apart, alarms off: {', '.join(s['watchdog_off']) or 'none'}, {duration_s / 60:.0f} min. "
@@ -110,8 +115,15 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
                      + ("-" if step["room_C"] is None else f"{step['room_C']:.2f}") + " C")
             print(step_line(step))
     except KeyboardInterrupt:
+        stopped_by = "ctrl_c"
         print("\nstopped by Ctrl+C: closing the SLM and camera, then the analysis of what was recorded")
+    except Exception as error:                           # e.g. LabError: the box missed max_box_misses reads in a row
+        stopped_by = f"error: {type(error).__name__}: {error}"
+        traceback.print_exc()
+        print(f"\nrun stopped by error: {type(error).__name__}: {error}; saving what was recorded")
     finally:
+        if lab._slm is not None:                         # also when the error came before the first map
+            kind = "fake" if isinstance(lab._slm, FakeSLM) else "real"
         lab.close()                                      # SLM blanked and closed, camera closed
         if server is not None:
             server.shutdown()
@@ -119,13 +131,13 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
     run_settings = {"map_L_ratio": map_L_ratio, "phase_scale": phase_scale, "grid": s["grid"], "focus_point": s["focus_point"],
                     "check_every_s": s["check_every_s"], "min_map_gap_s": s["min_map_gap_s"],
                     "watchdog_off": list(s["watchdog_off"])}
-    return finish(run_name, state, task, lab, steps, brain, duration_s, kind, run_settings)
+    return finish(run_name, state, task, lab, steps, brain, duration_s, kind, run_settings, stopped_by), stopped_by
 
 
 def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: list[dict], brain: str,
-           duration_s: float, kind: str, run_settings: dict | None = None) -> Path:
+           duration_s: float, kind: str, run_settings: dict | None = None, stopped_by: str = "completed") -> Path:
     """Save the steps and the AI usage, run the data analyst and the Scientist's review, draw the plot. run_settings:
-    this run's settings (map_L_ratio, phase_scale, grid, ...), saved in summary.json."""
+    this run's settings (map_L_ratio, phase_scale, grid, ...), saved in summary.json with stopped_by."""
     out = Path(SETTINGS["fake_out_dir" if kind == "fake" else "out_dir"]) / run_name
     out.mkdir(parents=True, exist_ok=True)
     if steps:
@@ -139,7 +151,7 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
                             (lab.run_id,))[0]["n"]
     eta = np.array([st["eta"] for st in steps]) if steps else np.array([np.nan])
     checks = [m["correlation"] for m in maps if m["kind"] == "check"]
-    summary = {"run_name": run_name, "brain": brain, "devices": kind, "duration_s": float(steps[-1]["t_s"]) if steps
+    summary = {"run_name": run_name, "brain": brain, "devices": kind, "stopped_by": stopped_by, "duration_s": float(steps[-1]["t_s"]) if steps
                else 0.0, "planned_duration_s": duration_s, "steps": len(steps), "N": lab.N, "mean_eta": float(np.nanmean(eta)),
                "first_eta": float(eta[0]), "last_eta": float(eta[-1]), "maps": sum(m["kind"] == "measure" for m in maps),
                "checks": len(checks), "median_check": float(np.median(checks)) if checks else float("nan"),
@@ -182,7 +194,41 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
     return out
 
 
+def self_test() -> None:
+    """The stand-in box goes down (closes every status request) mid-run: the run stops with LabError after
+    max_box_misses missed reads, and steps.csv, summary.json (stopped_by "error: ...") and the plot are still saved.
+    Fake devices and brain, a temporary lab database and output folder (never the lab database or results/)."""
+    import tempfile
+    import threading
+    global SETTINGS
+    start = stand_in.start
+    down_after_s = 45                                    # s, after the first map and a step or two
+
+    def start_and_fail_later(*args):
+        server, box_url, room_url = start(*args)
+        threading.Timer(down_after_s, lambda: setattr(server, "box_down", True)).start()
+        return server, box_url, room_url
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stand_in.start, SETTINGS = start_and_fail_later, {**SETTINGS, "fake_out_dir": tmp}
+        try:
+            out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"))
+        finally:
+            stand_in.start = start
+        summary = json.loads((out / "summary.json").read_text())
+        n_steps = len((out / "steps.csv").read_text().splitlines()) - 1
+        print(f"self-test: stopped_by {summary['stopped_by']!r} after {summary['duration_s']:.0f} s, {n_steps} steps in "
+              f"steps.csv, files {sorted(f.name for f in out.iterdir())}")
+        assert stopped_by == summary["stopped_by"] and stopped_by.startswith("error: LabError: box read missed")
+        assert n_steps == summary["steps"] >= 1 and summary["duration_s"] < 600
+        assert (out / "01_eta_maps_checks_temperatures.png").exists()
+    print("real_run.py self-test passed (fake devices, stand-in box, temporary folders)")
+
+
 if __name__ == "__main__":
+    if "--test" in sys.argv:
+        self_test()
+        sys.exit(0)
     parser = argparse.ArgumentParser(description="The Map agent on the real optics (box read only)")
     parser.add_argument("--brain", default=SETTINGS["brain"], help='AI_BRAIN provider, "rules" or "fake"')
     parser.add_argument("--duration_s", type=float, default=SETTINGS["duration_s"])
@@ -190,5 +236,6 @@ if __name__ == "__main__":
     parser.add_argument("--map_L_ratio", type=int, default=SETTINGS["map_L_ratio"], help="map patterns per input")
     parser.add_argument("--phase_scale", type=float, default=HARDWARE["slm_phase_scale"], help="SLM phase scale")
     args = parser.parse_args()
-    run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"], map_L_ratio=args.map_L_ratio,
-        phase_scale=args.phase_scale)
+    _, stopped_by = run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"],
+                        map_L_ratio=args.map_L_ratio, phase_scale=args.phase_scale)
+    sys.exit(1 if stopped_by.startswith("error") else 0)
