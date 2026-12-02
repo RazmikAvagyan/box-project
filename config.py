@@ -358,7 +358,8 @@ REAL_AGENT_RUN = {
     # The full Map agent; with the cooler broken the box stays far from its target, so the agent's own stability check
     # would call it "not stable" forever: own_stability_check False with use_messages (no Temperature agent here, so
     # no message ever puts it on hold) treats the box as stable. The analyst runs after the run (real_run.py).
-    "switches": {"own_stability_check": False, "use_messages": True, "use_analyst": False},
+    # use_prediction off: predict.py uses only the box temperature, but on the real setup the drift comes from SLM heat and time, so in the 2026-12-02 rules run every check was skipped from 390 s while eta fell from 45 to 27
+    "switches": {"own_stability_check": False, "use_messages": True, "use_analyst": False, "use_prediction": False},
     "human_mode": "off",           # the agent may measure, check and focus on its own; box writes are refused anyway
     # s, SAFETY min_map_gap_s in this run only: with the real drift (reference correlation 0.9 after ~150 s) the
     # simulation's 240 s kept a stale map up to 4 min; 120 s = two map checks [estimate]
