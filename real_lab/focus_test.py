@@ -32,7 +32,7 @@ from real_lab.lab import RealLab
 REAL_BOX_PLACEHOLDER = "http://127.0.0.1:9/never-used"
 POINTS = [0, 27, 63]
 COLUMNS = ["grid", "N", "L_ratio", "phase_scale", "check", "check_again", "point", "eta", "eta_clipped", "divisor",
-           "lower_bound", "map_s", "focus_s"]
+           "lower_bound", "map_s", "focus_s", "count", "eta_unclipped", "linearity"]
 
 
 def runs(long: bool, phase_scale: float | None, quick: bool) -> list[tuple[int, int, float]]:
@@ -59,7 +59,8 @@ def one_run(grid: int, L_ratio: int, phase_scale: float, fake: bool | None) -> t
             eta = lab.focus(point)
             f = lab.last_focus
             rows.append([grid, lab.N, L_ratio, phase_scale, check, None, point, eta, f["eta_clipped"], f["divisor"],
-                         f["lower_bound"], map_s, time.monotonic() - t1])
+                         f["lower_bound"], map_s, time.monotonic() - t1, f["count"], f["eta_unclipped"],
+                         f["linearity"]])
         check_again = lab.check_map()
         for row in rows:
             row[COLUMNS.index("check_again")] = check_again
@@ -83,7 +84,8 @@ def main() -> Path:
         print(f"grid {grid:2} (N {r[1]:3}), L_ratio {L_ratio:2}, phase x{scale:.2f}: check {r[4]:.3f} -> {r[5]:.3f}, "
               f"map {r[11]:.0f} s; theory eta {metrics.theoretical_enhancement(r[1]):.1f}; " +
               "; ".join(f"point {row[6]}: eta {row[7]:.1f}{' (lower bound)' if row[10] else ''} (clipped "
-                        f"{row[8]:.1f}, shutter / {row[9]})" for row in rows))
+                        f"{row[8]:.1f}, shutter / {row[9]}, count {row[13]:.0f}, unclipped {row[14]:.1f}, linearity "
+                        f"{'-' if row[15] is None else f'{row[15]:.3f}'})" for row in rows))
     print(f"total {(time.monotonic() - start) / 60:.1f} min")
     out = Path(HARDWARE["fake_focus_test_dir" if kind == "fake" else "focus_test_dir"]) / \
         f"{datetime.now():%Y-%m-%d_%H-%M-%S}"

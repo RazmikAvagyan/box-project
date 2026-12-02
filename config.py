@@ -300,10 +300,14 @@ HARDWARE = {
                                    # 256 gray levels; 0.95 fitted slightly better offline, 2026-11-30) [estimate]
     # Focus without clipping (RealLab.focus): a focus pixel at 255 is retaken at shutter / divisor until it is below
     # focus_max_count; eta = count * divisor / background. Once per session per divisor the camera's linearity is
-    # checked (dark-subtracted reference means at both shutters within linearity_tolerance of 1 / divisor).
+    # checked (dark-subtracted reference means at both shutters within linearity_tolerance of 1 / divisor), only over
+    # the reference pixels below focus_max_count at the normal shutter (~2 % of them are at 255 there), the same pixels
+    # at every shutter.
     "focus_shutter_divisors": [2, 4, 8, 16],
     "focus_max_count": 230,        # counts, a focus pixel below this is not clipped [estimate]
     "linearity_tolerance": 0.10,   # relative [estimate]
+    "light_n_frames": 5,           # frames averaged per image in the linearity check: at shutter / 16 only ~4 counts
+                                   # of light remain above dark [source: lab focus runs, 2026-12-02]
     "focus_test_dir": "results/real_box/maps/focus_test",             # real_lab/focus_test.py
     "fake_focus_test_dir": "results/hardware_test_fake/focus_test",   # the same with the fake devices (not committed)
     "pattern_seed": 0,             # random SLM patterns of RealLab (one generator for the whole lab)

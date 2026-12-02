@@ -79,6 +79,7 @@ class RealLab(Lab):
         self.X_est = self.map_time = self.last_check = self.last_eta = self._background = None
         self.last_focus = None                     # details of the last focus (eta, clipped eta, shutter, linearity)
         self._linearity, self._light_normal = {}, None   # per shutter divisor, once per session
+        self._light_mask = None                    # reference pixels not clipped at the normal shutter (camera shape)
         self._start = time.monotonic()
         self._room, self._room_t = None, -float("inf")
         self.state = state
@@ -315,12 +316,21 @@ class RealLab(Lab):
         self._record(t_start, "check_map", {}, self.last_check)
         return self.last_check
 
+    def _frames(self, phase: np.ndarray) -> np.ndarray:
+        """Mean of light_n_frames camera frames of one SLM image (H x W uint8): (camera shape)."""
+        return np.mean([hardware.measure(self._slm, self._camera, phase) for _ in range(self.hw["light_n_frames"])],
+                       axis=0)
+
     def _light(self) -> tuple[float, float]:
         """(Mean light of the reference image above the dark level, the dark level: the mean of a blank SLM image,
-        no light) at the current shutter, in counts."""
-        reference = hardware.measure(self._slm, self._camera, hardware.reference_frame(self.hw))
-        dark = float(hardware.measure(self._slm, self._camera, np.zeros(self._slm.shape, dtype=np.uint8)).mean())
-        return float(reference.mean()) - dark, dark
+        no light) at the current shutter, in counts, both averaged over light_n_frames frames. The light is taken only
+        over the reference pixels below focus_max_count at the normal shutter (clipped pixels would underestimate the
+        normal light); that mask is set by the first call, which must be at the normal shutter."""
+        reference = self._frames(hardware.reference_frame(self.hw))
+        dark = self._frames(np.zeros(self._slm.shape, dtype=np.uint8))
+        if self._light_mask is None:
+            self._light_mask = reference < self.hw["focus_max_count"]
+        return float((reference - dark)[self._light_mask].mean()), float(dark.mean())
 
     def _linear(self, divisor: int) -> tuple[bool, float, float]:
         """Once per session per divisor (called at the reduced shutter): is the light at shutter / divisor 1 / divisor
@@ -338,7 +348,8 @@ class RealLab(Lab):
         (clipped) is retaken at shutter / divisor (focus_shutter_divisors) until it is below focus_max_count, then eta =
         ((count - dark) * divisor + dark) / background (only the light scales with the shutter, not the camera's dark
         level, measured with a blank SLM image), if the camera is linear at that shutter (checked once per session); otherwise eta
-        is a lower bound (warning note). The normal shutter is restored. Details (also the clipped eta) in last_focus."""
+        is a lower bound (warning note). The normal shutter is restored. Details in last_focus: the clipped eta, the
+        final raw count, divisor, dark level, linearity (ratio x divisor) and the unclipped eta, also for a lower bound."""
         self._need_map()
         t_start = self.clock
         self.open_hardware()
@@ -349,8 +360,8 @@ class RealLab(Lab):
         count = float(self._show_and_read(E_focus)[0][0, point])
         normal = self._camera.s["shutter"]
         details = {"eta_clipped": count / self._background, "shutter": normal, "divisor": 1, "linear": None,
-                   "linearity": None, "dark": None, "lower_bound": False}
-        eta = details["eta_clipped"]
+                   "linearity": None, "dark": None, "lower_bound": False, "count": count}
+        eta = details["eta_unclipped"] = details["eta_clipped"]
         if count >= 255:
             if self._light_normal is None:
                 self._light_normal = self._light()[0]
@@ -365,10 +376,12 @@ class RealLab(Lab):
             finally:
                 hardware.set_exposure(self._slm, self._camera, normal)
             unclipped = ((count - details["dark"]) * details["divisor"] + details["dark"]) / self._background
+            details.update(count=count, eta_unclipped=unclipped)
             if not details["linear"]:
                 details["lower_bound"] = True
                 self.note(f"focus {point}: the camera is not linear at shutter / {details['divisor']} (light ratio x "
-                          f"divisor {details['linearity']:.2f}); eta {eta:.1f} is a lower bound", level="warning")
+                          f"divisor {details['linearity']:.2f}); eta {eta:.1f} is a lower bound (unclipped {unclipped:.1f})",
+                          level="warning")
             elif count >= self.hw["focus_max_count"]:
                 eta, details["lower_bound"] = unclipped, True
                 self.note(f"focus {point}: still {count:.0f} counts at shutter / {details['divisor']}; eta {eta:.1f} "
