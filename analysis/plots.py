@@ -915,6 +915,97 @@ def plot_drift_run(run: dict[str, np.ndarray], crossings: dict[float, float | No
     return _save(fig, path, dpi)
 
 
+def plot_real_runs_eta(runs: dict[str, dict], path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Focus eta of several real runs (label -> dict: t_s, eta, eta_rel (n,), map_t_s (k,)): top eta, bottom eta
+    relative to the value right after the run's first map; each run's map times as dotted lines in its colour."""
+    fig, (ax_e, ax_r) = plt.subplots(2, 1, figsize=(FIGSIZE[0], 1.5 * FIGSIZE[1]), sharex=True, layout="constrained")
+    fig.suptitle(title)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for (label, run), color in zip(runs.items(), colors):
+        t = run["t_s"] / 60.0
+        ax_e.plot(t, run["eta"], color=color, linewidth=1.5, marker=".", label=label)
+        ax_r.plot(t, run["eta_rel"], color=color, linewidth=1.5, marker=".", label=label)
+        for k, t_map in enumerate(run["map_t_s"] / 60.0):
+            for ax in (ax_e, ax_r):
+                ax.axvline(t_map, color=color, linewidth=1.0, linestyle=":",
+                           label=f"{label}: maps" if (k == 0 and ax is ax_e) else None)
+    ax_e.set_ylabel("focus η")
+    ax_r.set_ylabel("η / η after the first map")
+    ax_r.set_xlabel("time since the start of the run (min)")
+    for ax in (ax_e, ax_r):
+        ax.grid(alpha=GRID_ALPHA)
+    ax_e.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=10)
+    return _save(fig, path, dpi)
+
+
+def plot_map_lifetime(maps: dict[str, dict], levels: list[float], path: str | Path, title: str, dpi: int = 150) -> Path:
+    """One point per map (label -> dict of (k,) arrays: slm_rate (C/min), decay (%/min), and t_<level> (min, NaN: not
+    reached) with t_<level>_bound (min, the time the map was in use)): top the eta decay rate, below one small panel
+    per level with the time until eta < level x post-map eta (open markers: not reached before the next map or the
+    end, plotted at the time the map was in use, a lower bound). Colour = run."""
+    fig = plt.figure(figsize=(FIGSIZE[0], 1.5 * FIGSIZE[1]), layout="constrained")
+    fig.suptitle(title)
+    axes = fig.subplot_mosaic([["decay"] * len(levels), [f"t_{level:g}" for level in levels]])
+    ax_d = axes["decay"]
+    level_axes = [axes[f"t_{level:g}"] for level in levels]
+    for ax in level_axes:
+        ax.sharex(ax_d)
+        ax.sharey(level_axes[0])
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for (label, m), color in zip(maps.items(), colors):
+        ax_d.plot(m["slm_rate"], m["decay"], marker="o", color=color, linestyle="none", markersize=8, label=label)
+        for level, ax in zip(levels, level_axes):
+            t, bound = m[f"t_{level:g}"], m[f"t_{level:g}_bound"]
+            reached = np.isfinite(t)
+            ax.plot(m["slm_rate"][reached], t[reached], marker="o", color=color, linestyle="none", markersize=7)
+            ax.plot(m["slm_rate"][~reached], bound[~reached], marker="o", color=color, linestyle="none",
+                    markersize=7, markerfacecolor="none")
+    ax_d.axhline(0.0, color="grey", linewidth=1.0)
+    ax_d.set_ylabel("η slope after the map\n(% per min of the fit at the map time)")
+    ax_d.set_xlabel("SLM warming rate while the map was used (°C/min)")
+    ax_d.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=9)
+    for level, ax in zip(levels, level_axes):
+        ax.set_title(f"time until η < {level:g} × post-map η", fontsize=11)
+        ax.set_xlabel("SLM warming rate (°C/min)")
+    level_axes[0].set_ylabel("time after the map (min)")
+    level_axes[-1].plot([], [], marker="o", color="black", linestyle="none", markersize=7, label="reached")
+    level_axes[-1].plot([], [], marker="o", color="black", linestyle="none", markersize=7, markerfacecolor="none",
+                        label="not reached before\nthe next map\n(time in use, ≥)")
+    level_axes[-1].legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=9)
+    ax_d.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))   # shared: few enough for the small panels
+    for ax in [ax_d, *level_axes]:
+        ax.grid(alpha=GRID_ALPHA)
+    return _save(fig, path, dpi)
+
+
+def plot_drift_vs_temperature(run: dict[str, np.ndarray], path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Drift run (dict of (n,) arrays t_s, corr, slm_C): correlation to the first frame against the SLM temperature,
+    coloured by the time in min."""
+    fig, ax = plt.subplots(figsize=FIGSIZE, layout="constrained")
+    fig.suptitle(title)
+    ax.plot(run["slm_C"], run["corr"], color="grey", linewidth=0.8)
+    points = ax.scatter(run["slm_C"], run["corr"], c=run["t_s"] / 60.0, cmap="viridis", s=14, zorder=3)
+    fig.colorbar(points, ax=ax, label="time since the start of the run (min)")
+    ax.axhline(0.0, color="grey", linewidth=1.0)
+    ax.set_xlabel("SLM temperature (°C)")
+    ax.set_ylabel("correlation to the first frame")
+    ax.grid(alpha=GRID_ALPHA)
+    return _save(fig, path, dpi)
+
+
+def plot_lagged_correlation(lags_s: np.ndarray, curves: dict[str, np.ndarray], path: str | Path, title: str,
+                            dpi: int = 150) -> Path:
+    """Correlation of d(corr)/dt with each temperature rate (name -> (n_lags,)) against the lag in min (positive: the
+    temperature rate leads)."""
+    fig, ax = _new_plot(title, "lag (min, positive: the temperature change comes first)", "correlation coefficient")
+    for name, values in curves.items():
+        ax.plot(lags_s / 60.0, values, linewidth=1.5, marker=".", label=name)
+    ax.axhline(0.0, color="grey", linewidth=1.0)
+    ax.axvline(0.0, color="grey", linewidth=1.0)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=10)
+    return _save(fig, path, dpi)
+
+
 def plot_hardware_test(rows: dict[str, tuple[np.ndarray, np.ndarray]], path: str | Path, title: str,
                        names: tuple[str, str] = ("reference", "pattern")) -> Path:
     """Hardware test frames, one row per kind (e.g. "raw" (96, 96) and "intensity" (48, 48)): the two frames (names)
@@ -1043,6 +1134,15 @@ if __name__ == "__main__":
                              "b": {"t_s": np.arange(5.0) * 10, "corr": np.linspace(1, 0.95, 5), "slm_C": np.full(5, 27.2),
                                    "box_C": np.full(5, 22.0), "room_C": np.full(5, 20.6)}},
                             out / "drift_runs.png", "Drift runs"),
+            plot_real_runs_eta({"a": {"t_s": np.arange(5.0) * 30, "eta": np.linspace(40, 30, 5), "eta_rel": np.linspace(1, 0.75, 5),
+                                      "map_t_s": np.array([0.0, 90.0])}}, out / "real_runs_eta.png", "Real runs"),
+            plot_map_lifetime({"a": {"slm_rate": np.array([0.05, 0.02]), "decay": np.array([-2.0, -0.5]),
+                                     "t_0.9": np.array([3.0, np.nan]), "t_0.9_bound": np.array([5.0, 10.0]),
+                                     "t_0.8": np.array([np.nan, np.nan]), "t_0.8_bound": np.array([5.0, 10.0])}},
+                              [0.9, 0.8], out / "map_lifetime.png", "Map lifetime"),
+            plot_drift_vs_temperature({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, 0, 5), "slm_C": np.linspace(24, 25, 5)},
+                                      out / "drift_vs_slm.png", "Drift vs SLM"),
+            plot_lagged_correlation(np.arange(-2.0, 3.0) * 60, {"SLM": np.linspace(-0.5, 0.2, 5)}, out / "lags.png", "Lags"),
             plot_drift_run({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, -0.1, 5), "slm_C": np.linspace(24, 25, 5),
                             "box_C": np.full(5, 21.5), "room_C": np.array([20.5, np.nan, 20.5, 20.6, 20.6])},
                            {0.5: 2.0, 0.1: None}, out / "drift_run.png", "Drift run"),

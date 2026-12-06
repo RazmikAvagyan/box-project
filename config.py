@@ -379,6 +379,26 @@ REAL_AGENT_RUN = {
     "fake_drift_tau_s": 1500,
 }
 
+REAL_2DEC = {
+    # analysis/real_runs_2dec.py: the real Map agent runs and the drift run of 2026-12-02 (read only)
+    "data_dir": "results/from_lab_2026-12-02",
+    "db": "lab_state.sqlite",
+    # label -> (run id in the lab database, steps.csv folder under real_box/agent_runs or None: steps rebuilt from the
+    # database's step notes and focus rows). Run 3 (rules, stopped after two steps by a box timeout) is left out.
+    "runs": {"AI (Gemini)": (1, "real_agent_gemini_2026-12-02_14-12"),
+             "rules run 1": (2, "real_agent_rules_2026-12-02_14-45"),
+             "rules run 2": (4, None)},
+    "drift_npz": "real_box/stability/2026-12-02_14-08-57.npz",
+    "focus_test": "real_box/maps/focus_test/2026-12-02_13-02-26/results.npz",
+    "levels": [0.9, 0.8],          # map lifetime: time until eta < level x its value right after the map
+    "post_map_photos": 3,          # eta right after a map = median of this many focus photos (one jitters by ~+-2)
+    "min_steps_fit": 3,            # steps after a map needed for its eta slope and SLM warming rate [estimate]
+    "deriv_window_s": 60,          # s, drift run: moving average before d/dt (temperatures step by 0.01-0.03 C) [estimate]
+    "max_lag_s": 600,              # s, drift run: lags of the d(corr)/dt vs dT/dt correlation, both signs [estimate]
+    "out_dir": "results/analysis/real_2dec",
+    "dpi": 200,                    # thesis size
+}
+
 DRIFT_RUN = {
     # real_lab/drift.py: the same reference SLM image (bias grating) every interval_s for duration_s; correlation of each
     # frame to the first, with SLM, box and room temperatures [source: lab PC probe script, 2026-11-27]
