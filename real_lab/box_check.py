@@ -83,6 +83,9 @@ if __name__ == "__main__":
 
     if sys.argv[1:] != ["--test"]:
         sys.exit(main())
+    import contextlib
+    import io
+
     from real_lab import stand_in
 
     # The stand-in box (read-only: every POST gets 405), so a sent write shows up as a failed request.
@@ -104,6 +107,32 @@ if __name__ == "__main__":
         assert main(["--set-target", "20"], {"read_only": False}, url, answer("")) == 0 and len(asked) == 1
         # Answer y: the POST goes out (the stand-in answers 405, so the write fails cleanly with exit code 1).
         assert main(["--set-pid", "200", "4", "40"], {"read_only": False}, url, answer("y")) == 1 and len(asked) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # A writable stand-in (target 25 C at the start): answer y sends exactly one POST and the new status shows it;
+    # answer N sends nothing.
+    server, url, _ = stand_in.start(20.4, 25.0, 21.2, 21.8, writable=True)
+    try:
+        def run(argv: list[str], reply: str) -> tuple[int, str]:
+            """main() on the writable stand-in with answer reply: (exit code, printed text)."""
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(argv, {"read_only": False}, url, answer(reply))
+            print(out.getvalue(), end="")
+            return code, out.getvalue()
+
+        code, text = run(["--set-target", "20"], "N")
+        assert code == 0 and "nothing sent" in text and server.posts == []
+        code, text = run(["--set-target", "20"], "y")
+        assert code == 0 and server.posts == [(REAL_BOX["target_path"], {"target": 20.0})]
+        assert text.splitlines()[-1].startswith("box:") and "target 20 C" in text.splitlines()[-1]
+        code, text = run(["--set-pid", "200", "4", "40"], "N")
+        assert code == 0 and len(server.posts) == 1
+        code, text = run(["--set-pid", "200", "4", "40"], "y")
+        assert code == 0 and server.posts[1:] == [(REAL_BOX["pid_path"], {"kp": 200.0, "ki": 4.0, "kd": 40.0})]
+        assert text.splitlines()[-2] == "sent" and text.splitlines()[-1].startswith("box:")
     finally:
         server.shutdown()
         server.server_close()

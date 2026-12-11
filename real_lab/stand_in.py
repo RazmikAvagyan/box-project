@@ -2,8 +2,10 @@
 stand_in.py - a read-only stand-in for the box web API and the room server on 127.0.0.1, for runs at home.
 
 GET <base>/api/status gives box JSON (temperature, filtered, target, duty 0: the cooler is off) and GET <base>/room the
-room server JSON with the configured channel; every other request (any POST) gets 405. With server.box_down set, a
-box GET is closed without an answer (the box gone from the Wi-Fi; tests). Never contacts a real address.
+room server JSON with the configured channel; every other request (any POST) gets 405. With writable=True, POSTs to
+REAL_BOX target_path ({"target": T}, changes the status target) and pid_path ({"kp", "ki", "kd"}) are accepted and
+recorded in server.posts as (path, body). With server.box_down set, a box GET is closed without an answer (the box gone
+from the Wi-Fi; tests). Never contacts a real address.
 """
 
 from __future__ import annotations
@@ -15,9 +17,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from config import REAL_BOX
 
 
-def start(box_C: float, target_C: float, room_C: float, probe_C: float) -> tuple[HTTPServer, str, str]:
-    """Start the stand-in in a background thread; returns (server, box status URL, room URL). Stop with
-    server.shutdown() and server.server_close()."""
+def start(box_C: float, target_C: float, room_C: float, probe_C: float,
+          writable: bool = False) -> tuple[HTTPServer, str, str]:
+    """Start the stand-in in a background thread; returns (server, box status URL, room URL). writable: accept the
+    target and PID POSTs (else every POST gets 405). Stop with server.shutdown() and server.server_close()."""
     box = {"temperature": box_C, "filtered": box_C, "target": target_C, "duty": 0}
     room = {"channels": [{"name": REAL_BOX["room_channel"], "latest": {
         "temperature": room_C, "external_temperature": probe_C, "humidity": 40.0, "at": "2026-11-27T10:00:00Z"}}]}
@@ -39,14 +42,23 @@ def start(box_C: float, target_C: float, room_C: float, probe_C: float) -> tuple
             self.wfile.write(data)
 
         def do_POST(self):
-            self.send_response(405)                      # read-only
+            if not writable or self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"]):
+                self.send_response(405)                  # read-only
+                self.end_headers()
+                return
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.posts.append((self.path, body))
+            if self.path == REAL_BOX["target_path"]:
+                box["target"] = body["target"]
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.box_down = False
+    server.box_down, server.posts = False, []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     return server, f"{base}/api/status", f"{base}/room"
@@ -68,6 +80,15 @@ if __name__ == "__main__":
         raise AssertionError("a box that is down must not answer")
     except OSError as error:
         print(f"box down: {error!r}")
+    server.shutdown()
+    server.server_close()
+    # writable: the target POST changes the status, both POSTs are recorded.
+    server, box_url, _ = start(22.4, 20.0, 20.6, 21.3, writable=True)
+    base = box_url.rsplit("/api/", 1)[0]
+    for path, body in [(REAL_BOX["target_path"], {"target": 21.5}), (REAL_BOX["pid_path"], {"kp": 1, "ki": 2, "kd": 3})]:
+        urllib.request.urlopen(urllib.request.Request(base + path, data=json.dumps(body).encode()), timeout=2)
+    assert json.load(urllib.request.urlopen(box_url, timeout=2))["target"] == 21.5
+    assert [p for p, _ in server.posts] == [REAL_BOX["target_path"], REAL_BOX["pid_path"]]
     server.shutdown()
     server.server_close()
     print(f"stand-in box {status}, room channel {channels[0]['name']}: ok")
