@@ -2,7 +2,7 @@
 lab_api.py - the lab interface every lab provides, and the simulated lab.
 
 Lab is the interface (the agents use nothing else, always through agents.core.safe_lab.SafeLab): wait, clock,
-get_temperature, get_status, set_target, set_control, measure_map, check_map, focus, note, actor, run_id, plus
+get_temperature, get_status, set_target, set_control, set_pid, measure_map, check_map, focus, note, actor, run_id, plus
 truth() (the true temperature, for plots only: on the simulated lab, None on a real one), get_log() and n_points (the
 camera points, None if unknown). Two labs implement it: SimLab here and real_lab.lab.RealLab (the real box).
 A hardware failure raises LabError; the team graph puts the lab in its safe state and goes on.
@@ -27,6 +27,7 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
+from agents.core.safe_lab import pid_outside
 from box_simulation import thermostat
 from config import BASELINE, DRIFT_TEST, LAB_API, OPTICS, STATE
 from optics_simulation import ggs, lab, metrics
@@ -81,6 +82,10 @@ class Lab(ABC):
     @abstractmethod
     def set_control(self, on: bool) -> None:
         """Switch the PID on or off."""
+
+    @abstractmethod
+    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+        """New PID gains of the box (ValueError outside LAB_LIMITS pid_limits)."""
 
     @abstractmethod
     def measure_map(self) -> dict:
@@ -201,6 +206,15 @@ class SimLab(Lab):
         self._log(f"set_control {'on' if on else 'off'}")
         self._record(self.clock, "set_control", {"on": on}, None)
 
+    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+        """New PID gains (ValueError outside LAB_LIMITS pid_limits); the error sum is kept, as the box firmware
+        keeps it [estimate: the firmware code was not checked]."""
+        if pid_outside(kp, ki, kd):
+            raise ValueError(f"set_pid: {pid_outside(kp, ki, kd)}")
+        self.box.pid.Kp, self.box.pid.Ki, self.box.pid.Kd = kp, ki, kd
+        self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
+        self._record(self.clock, "set_pid", {"kp": kp, "ki": ki, "kd": kd}, None)
+
     def measure_map(self) -> dict:
         """Take L photos of the current sample and recover the map with GGS; takes measure_map_s of lab time.
 
@@ -294,6 +308,15 @@ if __name__ == "__main__":
     r3 = api.check_map()
     print(f"check_map with a new map: {r3:.3f} (expect about 0.87)")
 
+    gains = (api.box.pid.Kp, api.box.pid.Ki, api.box.pid.Kd)
+    api.set_pid(3000.0, 0.36, 40.0)
+    assert (api.box.pid.Kp, api.box.pid.Ki, api.box.pid.Kd) == (3000.0, 0.36, 40.0)
+    try:
+        api.set_pid(3000.0, 11.0, 40.0)
+        raise AssertionError("a gain outside pid_limits must raise")
+    except ValueError as error:
+        print(f"set_pid out of range: {error}")
+    api.set_pid(*gains)
     print("get_status:", api.get_status())
     print("last 10 log lines:")
     for line in api.get_log()[-10:]:

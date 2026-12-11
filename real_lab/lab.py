@@ -1,11 +1,12 @@
 """
 lab.py - RealLab: the real box behind the same interface as the simulated lab (agents.core.lab_api.Lab).
 
-The thermometer, the status, set_target and set_control talk to the box web API (REAL_BOX "url" = BOX_URL from .env,
-the status JSON; targets are POSTed as {"target": T} to REAL_BOX "target_path" on the same host). The box has no on/off
-endpoint: set_control(False) sets REAL_BOX "off_target_C" (above the box temperature, so the cooler stays idle, PWM 0)
-and keeps the last target; set_control(True) sets that target back. The PID gains are never written. The room temperature
-comes from ROOM_URL (the room channel, read at most every room_interval_s).
+The thermometer, the status, set_target, set_control and set_pid talk to the box web API (REAL_BOX "url" = BOX_URL from
+.env, the status JSON; targets are POSTed as {"target": T} to REAL_BOX "target_path", PID gains as {"kp", "ki", "kd"} to
+"pid_path", on the same host). Writes only with BOX_WRITE=1 in .env (REAL_BOX read_only False), else ReadOnlyError.
+The box has no on/off endpoint: set_control(False) sets REAL_BOX "off_target_C" (above the box temperature, so the cooler
+stays idle, PWM 0) and keeps the last target; set_control(True) sets that target back. The room temperature comes from
+ROOM_URL (the room channel, read at most every room_interval_s).
 
 measure_map, check_map and focus use the real SLM and camera (real_lab/hardware.py), opened on the first optics call
 (then warm_up) and kept open until close(); box-only use never touches them. N = slm_macro_grid^2 SLM inputs (random
@@ -35,6 +36,7 @@ import numpy as np
 
 from agents.core.lab_api import SETTINGS as SIM
 from agents.core.lab_api import Lab, LabError, ReadOnlyError
+from agents.core.safe_lab import pid_outside
 from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
@@ -214,9 +216,9 @@ class RealLab(Lab):
         self._request(urljoin(self.box_url, self.s["target_path"]), {"target": T})
 
     def _writable(self, what: str) -> None:
-        """ReadOnlyError if the box is read-only (REAL_BOX read_only)."""
+        """ReadOnlyError if the box is read-only (REAL_BOX read_only: BOX_WRITE is not 1 in .env)."""
         if self.s["read_only"]:
-            raise ReadOnlyError(f"{what} refused: box is read-only: cooler broken (REAL_BOX read_only)")
+            raise ReadOnlyError(f"{what} refused: box is read-only (BOX_WRITE=1 not set in .env, REAL_BOX read_only)")
 
     def set_target(self, T: float) -> None:
         """New box target in C (POST to target_path); remembered for set_control(True). Refused if read-only."""
@@ -243,6 +245,17 @@ class RealLab(Lab):
             self._post_target(self.s["off_target_C"])
         self._log(f"set_control {'on' if on else 'off'}")
         self._record(self.clock, "set_control", {"on": on}, None)
+
+    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+        """New PID gains of the box (POST {"kp", "ki", "kd"} to pid_path, never retried). Refused if read-only;
+        ValueError if a gain is outside LAB_LIMITS pid_limits."""
+        self._writable(f"set_pid({kp:g}, {ki:g}, {kd:g})")
+        if pid_outside(kp, ki, kd):
+            raise ValueError(f"set_pid: {pid_outside(kp, ki, kd)}")
+        gains = {"kp": kp, "ki": ki, "kd": kd}
+        self._request(urljoin(self.box_url, self.s["pid_path"]), gains)
+        self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
+        self._record(self.clock, "set_pid", gains, None)
 
     def open_hardware(self, slm=None, camera=None) -> None:
         """Open the SLM and camera (given ones, e.g. for a test, or HARDWARE's) and take the warm-up frames; nothing if
@@ -448,7 +461,8 @@ if __name__ == "__main__":
     flaky = {"timeouts": 0, "delay_s": 0.3}          # the next n status GETs get no answer within the client's timeout
 
     class StandInBox(BaseHTTPRequestHandler):
-        """GET /api/status and /room; POST {"target": T} to the target path changes the status; other POSTs get 404.
+        """GET /api/status and /room; POST {"target": T} to the target path changes the status, POST {"kp", "ki", "kd"}
+        to the PID path is recorded; other POSTs get 404.
         While flaky["timeouts"] > 0 a status GET is answered by nothing (a box Wi-Fi dropout)."""
 
         def _send(self, body: dict) -> None:
@@ -470,11 +484,12 @@ if __name__ == "__main__":
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(("POST", self.path, body))
-            if self.path != REAL_BOX["target_path"]:                # the box has no other write path we use
+            if self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"]):   # no other write path we use
                 self.send_response(404)
                 self.end_headers()
                 return
-            box["target"] = body["target"]
+            if self.path == REAL_BOX["target_path"]:
+                box["target"] = body["target"]
             self._send({})
 
         def log_message(self, *args):
@@ -498,10 +513,26 @@ if __name__ == "__main__":
     operator = SafeLab(lab, "operator")
     from config import LAB_LIMITS
     near_room = round(room["channels"][0]["latest"]["temperature"] - LAB_LIMITS["room_margin_C"] + 0.1, 6)
-    # The default box is read-only (cooler broken): a write is a refused action, nothing is sent, reading works.
-    read_only = RealLab(state, "real_lab_read_only", box_url=f"{base}/api/status", room_url=f"{base}/room")
+    # read_only comes from .env: only BOX_WRITE=1 makes the box writable (a fresh Python per value; a value already in
+    # the environment wins over .env, so the local .env cannot change this check).
+    import os
+    import subprocess
+    import sys
+    for value, expected in [("", True), ("0", True), ("yes", True), ("1", False)]:
+        out = subprocess.run([sys.executable, "-c", "from config import REAL_BOX; print(REAL_BOX['read_only'])"],
+                             env={**os.environ, "BOX_WRITE": value}, capture_output=True, text=True, check=True).stdout
+        assert out.strip() == str(expected), (value, out)
+    print("BOX_WRITE: only 1 makes the box writable")
+    # BOX_WRITE unset (the default): a write is a refused action, nothing is sent, reading works.
+    read_only = RealLab(state, "real_lab_read_only", box_url=f"{base}/api/status", room_url=f"{base}/room",
+                        settings={"read_only": True})
     posts_before = len([r for r in requests if r[0] == "POST"])
-    for name, args in [("set_target", (20.0,)), ("set_control", (False,))]:
+    try:
+        read_only.set_pid(200.0, 4.0, 40.0)
+        raise AssertionError("set_pid on a read-only box must raise ReadOnlyError")
+    except ReadOnlyError as error:
+        print(f"read-only box, set_pid: {error}")
+    for name, args in [("set_target", (20.0,)), ("set_control", (False,)), ("set_pid", (200.0, 4.0, 40.0))]:
         try:
             getattr(SafeLab(read_only, "operator"), name)(*args)
             raise AssertionError(f"{name} on a read-only box must be refused")
@@ -525,6 +556,22 @@ if __name__ == "__main__":
     assert off_on == [(REAL_BOX["target_path"], {"target": REAL_BOX["off_target_C"]}),
                       (REAL_BOX["target_path"], {"target": near_room})]
     assert lab.get_temperature()["target"] == near_room
+
+    # PID gains: {"kp", "ki", "kd"} to the PID path, once (a write is not repeated); a gain out of range sends nothing.
+    operator.set_pid(800.0, 0.5, 40.0)
+    pid_posts = [(path, body) for kind, path, body in requests if kind == "POST" and path == REAL_BOX["pid_path"]]
+    print(f"set_pid: {pid_posts}")
+    assert pid_posts == [(REAL_BOX["pid_path"], {"kp": 800.0, "ki": 0.5, "kd": 40.0})]
+    posts_before = len([r for r in requests if r[0] == "POST"])
+    for gains in [(LAB_LIMITS["pid_limits"]["kp"][1] + 1, 0.5, 40.0), (800.0, -1.0, 40.0), (800.0, 0.5, 2000.0)]:
+        try:
+            lab.set_pid(*gains)
+            raise AssertionError(f"set_pid{gains} must raise ValueError")
+        except ValueError as error:
+            print(f"set_pid{gains}: {error}")
+    assert len([r for r in requests if r[0] == "POST"]) == posts_before
+    assert state.query("SELECT args FROM actions WHERE action = 'set_pid'")[0]["args"] == \
+        '{"kp": 800.0, "ki": 0.5, "kd": 40.0}'
     assert [a["args"] for a in state.query("SELECT args FROM actions WHERE action = 'set_control'")] == \
         ['{"on": true}', '{"on": false}', '{"on": true}']
     warnings = state.query("SELECT actor, text FROM notes WHERE level = 'warning' AND text LIKE '%can only cool%'")

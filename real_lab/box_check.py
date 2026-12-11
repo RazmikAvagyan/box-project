@@ -1,0 +1,110 @@
+"""
+box_check.py - look at the box from the command line, and write a target or PID gains by hand.
+
+Prints the box status (temperature, filtered, target, duty) from BOX_URL. With --set-target T or --set-pid KP KI KD it
+writes through SafeLab(RealLab) as the operator (the same hard limits and the same POSTs as the agents), but only with
+BOX_WRITE=1 in .env, and only after printing what it will send and a "y" to the y/N question. A write is never retried.
+
+python -m real_lab.box_check                          status only
+python -m real_lab.box_check --set-target 20          new target (C)
+python -m real_lab.box_check --set-pid 200 4 40       new PID gains Kp Ki Kd
+python -m real_lab.box_check --test                   self-test on the stand-in box (127.0.0.1, never the box)
+"""
+
+from __future__ import annotations
+
+import argparse
+from urllib.parse import urljoin
+
+from agents.core.lab_api import LabError
+from agents.core.safe_lab import SafeLab, pid_outside
+from config import LAB_LIMITS, REAL_BOX
+from real_lab.lab import RealLab
+from real_lab.logger import get_json
+
+
+def status_line(box: dict) -> str:
+    """One line of the box status JSON."""
+    return (f"box: temperature {box['temperature']:.3f} C, filtered {box['filtered']:.3f} C, target "
+            f"{box['target']:g} C, duty {box['duty']} / {REAL_BOX['duty_max']}")
+
+
+def main(argv: list[str] | None = None, settings: dict | None = None, box_url: str | None = None, ask=input) -> int:
+    """The CLI; settings: REAL_BOX overrides, box_url: default BOX_URL, ask: (question) -> answer. Returns the exit
+    code: 0 done (or nothing sent after "N"), 1 refused or failed."""
+    parser = argparse.ArgumentParser(description="Box status; --set-target / --set-pid write (BOX_WRITE=1 only)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--set-target", type=float, metavar="T", help="new box target in C")
+    group.add_argument("--set-pid", type=float, nargs=3, metavar=("KP", "KI", "KD"), help="new PID gains")
+    args = parser.parse_args(argv)
+    s = {**REAL_BOX, **(settings or {})}
+    box_url = box_url or s["url"]
+    if not box_url:
+        print("no box URL: set BOX_URL in .env (see .env.example)")
+        return 1
+    try:
+        print(status_line(get_json(box_url, s["timeout_s"])))
+    except (OSError, ValueError) as error:
+        print(f"box read failed: {error}")
+        return 1
+    if args.set_target is None and args.set_pid is None:
+        return 0
+
+    if args.set_target is not None:
+        path, body = s["target_path"], {"target": args.set_target}
+        low, high = LAB_LIMITS["target_min_C"], LAB_LIMITS["target_max_C"]
+        problem = None if low <= args.set_target <= high else f"target outside {low:g} .. {high:g} C"
+    else:
+        path, body = s["pid_path"], dict(zip(("kp", "ki", "kd"), args.set_pid))
+        problem = pid_outside(*args.set_pid)
+    if s["read_only"]:
+        print("not sent: the box is read-only (set BOX_WRITE=1 in .env to write)")
+        return 1
+    if problem:
+        print(f"not sent: {problem}")
+        return 1
+    print(f"will send: POST {urljoin(box_url, path)} {body}")
+    if ask("Send? [y/N] ").strip().lower() != "y":
+        print("nothing sent")
+        return 0
+    door = SafeLab(RealLab(None, "box_check", box_url=box_url, room_url="", settings=s), "box_check", "operator")
+    try:
+        door.set_target(args.set_target) if args.set_target is not None else door.set_pid(*args.set_pid)
+    except (LabError, PermissionError) as error:
+        print(f"write failed: {error}")
+        return 1
+    print("sent")
+    print(status_line(get_json(box_url, s["timeout_s"])))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] != ["--test"]:
+        sys.exit(main())
+    from real_lab import stand_in
+
+    # The stand-in box (read-only: every POST gets 405), so a sent write shows up as a failed request.
+    server, url, _ = stand_in.start(20.4, 20.0, 21.2, 21.8)
+    asked = []
+
+    def answer(reply: str):
+        """An ask() that records the question and answers reply."""
+        return lambda question: asked.append(question) or reply
+
+    try:
+        assert main([], box_url=url) == 0
+        # BOX_WRITE unset: refused before asking, nothing sent.
+        assert main(["--set-pid", "200", "4", "40"], {"read_only": True}, url, answer("y")) == 1 and not asked
+        # Out of range: refused before asking.
+        assert main(["--set-pid", "200", "11", "40"], {"read_only": False}, url, answer("y")) == 1 and not asked
+        assert main(["--set-target", "40"], {"read_only": False}, url, answer("y")) == 1 and not asked
+        # Writable, answer N (or just Enter): asked once, nothing sent.
+        assert main(["--set-target", "20"], {"read_only": False}, url, answer("")) == 0 and len(asked) == 1
+        # Answer y: the POST goes out (the stand-in answers 405, so the write fails cleanly with exit code 1).
+        assert main(["--set-pid", "200", "4", "40"], {"read_only": False}, url, answer("y")) == 1 and len(asked) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("box_check.py self-test passed (stand-in box only)")

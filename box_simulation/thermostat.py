@@ -188,7 +188,7 @@ class PID:
     def update(self, e: float) -> int:
         """Duty (0..duty_max) for the error e = T_filtered - T_target (C, positive = too warm)."""
         # Anti-windup: the sum cannot grow beyond what the integral term could ever use.
-        limit = self.duty_max / self.Ki
+        limit = self.duty_max / self.Ki if self.Ki else np.inf        # Ki 0 (allowed by set_pid): no I term
         # Conditional integration (optional): while the cooler is already full on and it is still too warm (or
         # already off and still too cold), more integral cannot help, so do not let it build up.
         saturated = (self.duty_last == self.duty_max and e > 0) or (self.duty_last == 0 and e < 0)

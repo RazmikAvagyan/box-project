@@ -418,6 +418,9 @@ LAB_LIMITS = {
     "room_margin_C": 0.5,          # C, a target above room - this gets a warning: the box can only cool [estimate: the box
                                    # holds 20.0 C in a 20.8 C room at about 10 % cooler duty, so 1.0 warned in normal use]
     "max_errors": 3,               # hardware errors in one team run before it stops cleanly (agents.team.team) [estimate]
+    # PID gains anyone may set (set_pid, both labs; SafeLab refuses others), (min, max), inclusive. The box runs Kp 200,
+    # Ki 4, Kd 40; the gain searches went up to Kp 2500, Ki 2 (PID_TUNING) [estimate]
+    "pid_limits": {"kp": (0.0, 10000.0), "ki": (0.0, 10.0), "kd": (0.0, 1000.0)},
 }
 
 REAL_BOX = {
@@ -438,12 +441,14 @@ REAL_BOX = {
     # macOS CA bundle (the python.org Python has none of its own); elsewhere (e.g. Windows) None = the system default
     "ca_file": "/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None,
     "user_agent": "real-box-logger",                     # the room server answers 403 to the default Python-urllib agent
-    # Write path of the box web API on the host of BOX_URL, JSON {"target": T} (real_lab/lab.py) [source: box web page,
-    # 2026-11-26]. The box also has POST /api/pid {"kp", "ki", "kd"}, not used here, and no on/off endpoint.
+    # Write paths of the box web API on the host of BOX_URL (real_lab/lab.py): JSON {"target": T} and {"kp", "ki", "kd"}
+    # [source: box web page, 2026-11-26; the PID path verified on the box 2026-11-26]. No on/off endpoint.
     "target_path": "/api/set",
-    # The box is only read while its cooler is broken: set_target / set_control raise ReadOnlyError, SafeLab reports a
-    # refused action [source: lab, 2026-11-27]
-    "read_only": True,
+    "pid_path": "/api/pid",
+    # Box writes only with BOX_WRITE=1 in .env; anything else (or no line) = read-only, so nothing writes by accident:
+    # set_target / set_control / set_pid raise ReadOnlyError, SafeLab reports a refused action [source: lab, 2026-11-27,
+    # cooler broken]
+    "read_only": os.environ.get("BOX_WRITE", "").strip() != "1",
     # No off switch on the box: "control off" sets this target, above the box temperature, so the cooler stays idle
     # (PWM 0); "control on" sets the remembered target back.
     "off_target_C": LAB_LIMITS["target_max_C"],

@@ -5,9 +5,10 @@ a lab (any lab of the lab_api.Lab interface: the simulated lab or the real one).
 Per role (the actor's name, or the role given):
   map_agent          wait, read, measure_map, check_map, focus
   temperature_agent  wait, read, set_control(on=True)
-  operator           everything
+  operator           everything (the only role that may set the target, and so the only one that may set_pid)
 Read (get_temperature, get_status, truth, get_log) and note are allowed for everyone. Hard limits for everyone:
-a target only within LAB_LIMITS target_min_C .. target_max_C, a focus point only inside the camera (0 .. n_points - 1).
+a target only within LAB_LIMITS target_min_C .. target_max_C, PID gains only within LAB_LIMITS pid_limits, a focus
+point only inside the camera (0 .. n_points - 1).
 A refused call writes a warning note and raises PermissionError.
 
 Target vs room: the box can only cool. A new target above (room - room_margin_C) is allowed but writes a warning note
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 from config import LAB_LIMITS
 
-LAB_ACTIONS = ("wait", "set_target", "set_control", "measure_map", "check_map", "focus")
+LAB_ACTIONS = ("wait", "set_target", "set_control", "set_pid", "measure_map", "check_map", "focus")
 PERMISSIONS = {
     "map_agent": ("wait", "measure_map", "check_map", "focus"),
     "temperature_agent": ("wait", "set_control"),         # set_control(on=True) only, see set_control
@@ -35,6 +36,14 @@ def target_vs_room(T: float, room: float | None) -> str | None:
         return (f"target {T:g} C is above room {room:.2f} C - {LAB_LIMITS['room_margin_C']:g} C: "
                 "the box can only cool, it may not reach it")
     return None
+
+
+def pid_outside(kp: float, ki: float, kd: float) -> str | None:
+    """The reason if a gain is outside LAB_LIMITS pid_limits (also used by the labs themselves), else None."""
+    bad = [f"{name} {value:g} outside {low:g} .. {high:g}"
+           for name, value in (("kp", kp), ("ki", ki), ("kd", kd))
+           for low, high in [LAB_LIMITS["pid_limits"][name]] if not low <= value <= high]
+    return ", ".join(bad) or None
 
 
 class SafeLab:
@@ -140,6 +149,15 @@ class SafeLab:
             self._refuse("set_control", args, "the temperature_agent role may only switch the control on")
         return self._write("set_control", args, lambda: self._lab.set_control(on))
 
+    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+        """New PID gains of the box, within the hard limits; only for a role that may set the target."""
+        args = {"kp": kp, "ki": ki, "kd": kd}
+        if "set_target" not in PERMISSIONS[self.role]:
+            self._refuse("set_pid", args, f"the {self.role} role may not set the target, so not the PID either")
+        if pid_outside(kp, ki, kd):
+            self._refuse("set_pid", args, pid_outside(kp, ki, kd))
+        return self._write("set_pid", args, lambda: self._lab.set_pid(kp, ki, kd))
+
     def measure_map(self) -> dict:
         """A new map (see the lab)."""
         self._allow("measure_map", {})
@@ -199,7 +217,7 @@ if __name__ == "__main__":
             return False
 
     calls = {"wait": (10,), "measure_map": (), "check_map": (), "focus": (27,), "set_target": (20.0,),
-             "set_control": (True,)}
+             "set_control": (True,), "set_pid": (200.0, 4.0, 40.0)}
     expected = {"map_agent": {"wait", "measure_map", "check_map", "focus"},
                 "temperature_agent": {"wait", "set_control"},
                 "operator": set(calls)}
@@ -212,6 +230,7 @@ if __name__ == "__main__":
         assert ran == allowed, (role, ran)
         assert all(actor == role for actor, _, _ in lab.calls), "every call runs as the SafeLab's actor"
         assert len([n for n in lab.notes if n[1] == "warning" and "permission: refused" in n[2]]) == len(refused)
+        assert ("set_pid" in ran) == ("set_target" in ran), "set_pid only for a role that may set the target"
         assert lab.actor == "operator", "the lab's own actor is put back after each call"
         assert safe.get_temperature()["kalman"] == 20.0 and safe.truth() is None
 
@@ -228,8 +247,14 @@ if __name__ == "__main__":
         assert tried(operator, "set_target", T) == ok, T
     for point, ok in [(0, True), (63, True), (64, False), (-1, False), (2.5, False), (True, False)]:
         assert tried(operator, "focus", point) == ok, point
-    print(f"limits: target only {LAB_LIMITS['target_min_C']:g} .. {LAB_LIMITS['target_max_C']:g} C, focus point "
-          "0 .. 63: ok")
+    limits = LAB_LIMITS["pid_limits"]
+    for gains, ok in [((limits["kp"][1], limits["ki"][1], limits["kd"][1]), True), ((0.0, 0.0, 0.0), True),
+                      ((limits["kp"][1] + 1, 4.0, 40.0), False), ((200.0, -0.1, 40.0), False),
+                      ((200.0, 4.0, limits["kd"][1] + 1), False)]:
+        assert tried(operator, "set_pid", *gains) == ok, gains
+    assert "kd 1001 outside" in lab.notes[-1][2] and lab.calls[-1] == ("operator", "set_pid", (0.0, 0.0, 0.0))
+    print(f"limits: target only {LAB_LIMITS['target_min_C']:g} .. {LAB_LIMITS['target_max_C']:g} C, PID gains "
+          f"{limits}, focus point 0 .. 63: ok")
 
     # Target vs room: allowed with a warning above room - margin; skipped with a note when the room is unknown.
     lab = StandInLab(room=21.0)
