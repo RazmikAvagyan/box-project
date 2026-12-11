@@ -399,6 +399,21 @@ REAL_2DEC = {
     "dpi": 200,                    # thesis size
 }
 
+REAL_7DEC = {
+    # analysis/real_runs_7dec.py: the AI run of 2026-12-02 against the rules run of 2026-12-07 (predictor off), read only
+    "data_dir": "results/from_lab_2026-12-02",
+    "db": "lab_state.sqlite",      # the lab database copy; it ends with the 2 Dec runs (the 7 Dec run is not in it)
+    # label -> run folder under data_dir (holds steps.csv, summary.json and the analyst's <run name>.json)
+    "runs": {"AI (Gemini) 2 Dec": "real_box/agent_runs/real_agent_gemini_2026-12-02_14-12",
+             "rules 7 Dec": "real_agent_rules_2026-12-07_13-52"},
+    # s, first map of a run that is not in the database: its time is in no file; every run starts with a map [estimate]
+    "first_map_s": 0.0,
+    "eta_good": 35.0,              # share of focus photos with eta at least this [estimate]
+    "post_map_photos": 3,          # bottom panel: eta / median of the run's first photos (one jitters by ~+-2)
+    "out_dir": "results/analysis/real_7dec",
+    "dpi": 200,                    # thesis size
+}
+
 DRIFT_RUN = {
     # real_lab/drift.py: the same reference SLM image (bias grating) every interval_s for duration_s; correlation of each
     # frame to the first, with SLM, box and room temperatures [source: lab PC probe script, 2026-11-27]
