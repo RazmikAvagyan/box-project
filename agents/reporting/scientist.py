@@ -127,6 +127,8 @@ def read_all() -> tuple[dict[str, float], dict]:
             sources.update(flatten(json.loads(path.read_text()), f"{path.relative_to('results')}:"))
     for path in sorted(Path("results/analysis").glob("*/*.json")):
         report = json.loads(path.read_text())
+        if "findings" not in report:              # not an analyst report (e.g. real_2dec/numbers.json): skipped
+            continue
         name = f"analysis/{path.parent.name}/{path.stem}"
         seen = {}
         for f in report["findings"]:
