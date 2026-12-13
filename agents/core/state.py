@@ -49,10 +49,12 @@ CREATE TABLE IF NOT EXISTS findings (run_id INTEGER, kind TEXT, text TEXT, value
 class LabState:
     """The lab database in one SQLite file; rows are written by LabAPI and read by the agents."""
 
-    def __init__(self, path: str | Path):
-        """Open (or create) the database file at path and create missing tables."""
+    def __init__(self, path: str | Path, check_same_thread: bool = True):
+        """Open (or create) the database file at path and create missing tables. check_same_thread False: the
+        connection may be used from other threads too; the caller must then serialise every use (the MCP server's
+        lock)."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
+        self.db = sqlite3.connect(str(path), check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
 

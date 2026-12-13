@@ -100,31 +100,54 @@ def _interrupt(signum, frame) -> None:
 
 def run_hold(lab: SafeLab, controller: Controller, target: float, duration_s: float,
              period_s: float = SETTINGS["period_s"], timeout_s: float | None = None, out_dir: str | Path | None = None,
-             lab_name: str = "lab") -> dict:
+             lab_name: str = "lab", install_signals: bool = True, stop=None, wait_slice_s: float = SETTINGS["stop_slice_s"],
+             progress: dict | None = None) -> dict:
     """Hold the box at target for duration_s with the controller (see the module docstring). Returns {"csv", "steps",
-    "stopped_by": "completed" / "ctrl_c" (also SIGTERM / SIGHUP) / "refused: ...", "cancelled": the closing
-    set_duty(-1) went through}. Any other exception is raised again after the cancel. Must run in the main thread
-    (signal handlers); the old SIGTERM / SIGHUP handlers are restored at the end."""
+    "stopped_by": "completed" / "ctrl_c" (also SIGTERM / SIGHUP) / "stopped" (stop set) / "refused: ...", "cancelled":
+    the closing set_duty(-1) went through}. Any other exception is raised again after the cancel.
+    install_signals: SIGTERM / SIGHUP handlers for the run (main thread only; the old ones are restored at the end);
+    False for a run in another thread. stop: a threading.Event, checked every step and between wait slices of
+    wait_slice_s (None: one wait of period_s per step). progress: a dict filled while the run goes on (the result
+    keys plus elapsed_s, last_raw, last_filtered, last_duty) and returned as the result."""
     timeout_s = SETTINGS["timeout_periods"] * period_s if timeout_s is None else timeout_s
     path = csv_path(out_dir or SETTINGS["out_dir"], lab_name, controller)
     result = {"csv": path, "steps": 0, "stopped_by": "completed", "cancelled": False}
+    if progress is not None:
+        progress.update(result, elapsed_s=0.0, last_raw=None, last_filtered=None, last_duty=None)
+        result = progress
+    stopped = lambda: stop is not None and stop.is_set()
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
         # SIGHUP does not exist on Windows (the lab PC).
-        old_handlers = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
-                        if sig is not None}
+        old_handlers = {} if not install_signals else {
+            sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
+            if sig is not None}
         try:
             lab.set_target(target)
-            end = lab.clock + duration_s
-            while lab.clock < end:
+            start = lab.clock
+            end = start + duration_s
+            while lab.clock < end and not stopped():
                 reading = lab.get_temperature()
                 duty = controller.step(reading, target, period_s)
                 lab.set_duty(duty, timeout_s)
                 writer.writerow([f"{lab.clock:.2f}", reading["raw"], controller.filtered, target, duty])
                 f.flush()
                 result["steps"] += 1
-                lab.wait(period_s)
+                if progress is not None:
+                    progress.update(elapsed_s=lab.clock - start, last_raw=reading["raw"],
+                                    last_filtered=controller.filtered, last_duty=duty)
+                if stop is None:
+                    lab.wait(period_s)
+                    continue
+                waited = 0.0
+                while waited < period_s and not stop.is_set():
+                    lab.wait(min(wait_slice_s, period_s - waited))
+                    waited += min(wait_slice_s, period_s - waited)
+                if progress is not None:
+                    progress["elapsed_s"] = lab.clock - start
+            if stopped():
+                result["stopped_by"] = "stopped"
         except KeyboardInterrupt:
             result["stopped_by"] = "ctrl_c"
         except PermissionError as error:

@@ -4,8 +4,8 @@ human.py - the human in the loop: a LangGraph interrupt before the act node of e
 HUMAN["mode"] in config.py:
   "off"          no interrupt; everything exactly as without a human (default)
   "suggest"      the agents only propose: every planned action waits for approval, nothing runs without it
-  "approve_big"  only big actions wait: set_target, set_control, measure_map, and anything an AI brain proposes that
-                 the rules would not; waits, checks, focus photos and messages go through without asking
+  "approve_big"  only big actions wait: set_target, set_control, measure_map (and the MCP server's start_hold and
+                 set_duty), and anything an AI brain proposes that the rules would not; waits, checks, focus photos and messages go through without asking
 The approval comes from a function approver(proposal) -> bool, proposal = {"agent", "action", "args", "reason"}:
 in the terminal ask_terminal (y/n with a timeout; no answer = refused, so nothing changes and the lab keeps its safe
 state), in tests a scripted one. Every proposal, approval and refusal is a note with the actor "human".
@@ -26,7 +26,7 @@ from agents.core.safe_lab import SafeLab
 from config import HUMAN
 
 MODES = ("off", "suggest", "approve_big")
-BIG = ("set_target", "set_control", "measure_map")
+BIG = ("set_target", "set_control", "measure_map", "start_hold", "set_duty")    # the last two: MCP cooler tools
 _threads = itertools.count()
 
 

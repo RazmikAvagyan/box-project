@@ -8,7 +8,14 @@ MCP["role"]) and calls only SafeLab's methods: the permissions, hard limits and 
 agents/core/safe_lab.py apply to every call, and the raw lab is never reachable.
 
 Lab tools: get_temperature, get_status, get_log, wait (at most MCP max_wait_s), set_target, set_control, measure_map,
-check_map, focus. HUMAN["mode"] applies as for the agents: "approve_big" / "suggest" ask y/n on the terminal the server
+check_map, focus, set_duty (one manual cooler power, then the box PID again after timeout_s).
+Cooler hold tools: start_hold (agents.core.cooler_controller.run_hold in a background thread: the PC controller sets
+the cooler duty every few seconds; MCP min_hold_s .. max_hold_s; one hold at a time), hold_status, stop_hold (the hold
+sends set_duty(-1), so the box's own PID takes over, before the tool returns). While a hold runs, every lab action tool
+(wait, set_target, set_control, measure_map, check_map, focus, set_duty, start_hold) is refused; the read tools stay.
+The hold thread and the tools share one lock around every lab and database call (the lab is not thread safe). When the
+server ends (client gone, SIGTERM / SIGHUP) the hold is stopped and cancels manual mode; the box's own set_duty timeout
+is the last safety. HUMAN["mode"] applies as for the agents: "approve_big" / "suggest" ask y/n on the terminal the server
 runs in (/dev/tty; no terminal or no answer in HUMAN timeout_s = refused); "off" adds no ask (the MCP client's own
 approval prompt is the human check).
 Read tools (lab database, read-only): list_runs, run_summary, findings, messages; the Scientist report is the resource
@@ -21,21 +28,52 @@ python -m mcp_server.server --test   self-test: every tool in-process on the sim
 
 from __future__ import annotations
 
+import atexit
 import json
 import select
+import threading
+import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from agents.core.cooler_controller import PidKalmanController, run_hold
 from agents.core.human import Human
 from agents.core.safe_lab import SafeLab, target_vs_room
 from agents.core.state import LabState
-from config import HUMAN, STATE, THERMOSTAT
+from config import CONTROLLER, HUMAN, STATE, THERMOSTAT
 from config import MCP as SETTINGS
 
 # The MCP client may start the server in any folder: the lab database and the report are found from the project root.
 ROOT = Path(__file__).resolve().parent.parent
+CONTROLLERS = {"pid_kalman": PidKalmanController}      # start_hold's controller names
+
+
+class Serialised:
+    """The SafeLab door as the hold thread sees it: every call (and the clock) under the server's lock, then a short
+    sleep (MCP hold_yield_s) so the tools get the lock between the hold's calls."""
+
+    def __init__(self, door: SafeLab, lock):
+        self._door, self._lock = door, lock
+
+    @property
+    def clock(self) -> float:
+        """Lab time in s."""
+        with self._lock:
+            return self._door.clock
+
+    def __getattr__(self, name):
+        method = getattr(self._door, name)
+
+        def locked(*args, **kwargs):
+            try:
+                with self._lock:
+                    return method(*args, **kwargs)
+            finally:
+                time.sleep(SETTINGS["hold_yield_s"])
+        return locked
 
 
 def plain(value):
@@ -70,24 +108,49 @@ def make_lab(state: LabState):
 
 
 def build(door: SafeLab, state: LabState, human: Human | None = None, report: str | Path = ROOT / SETTINGS["report"],
-          max_wait_s: float = SETTINGS["max_wait_s"]) -> MCPServer:
-    """The MCP server over one SafeLab (door) and the lab database (state, read-only for the read tools). The tools
-    are async so they run on the server's own thread (SQLite connections may not change threads; one client)."""
+          max_wait_s: float = SETTINGS["max_wait_s"], hold_dir: str | Path = ROOT / CONTROLLER["out_dir"]) -> MCPServer:
+    """The MCP server over one SafeLab (door) and the lab database (state, read-only for the read tools; opened with
+    check_same_thread=False when a hold may run). The tools are async so they run on the server's own thread; the hold
+    runs in a background thread, and every lab and database call of both goes through one lock. hold_dir: the hold
+    CSV logs."""
     server = MCPServer("box-lab", instructions=(
         "A temperature-controlled box with a scattering sample, an SLM and a camera (simulated unless configured "
-        "otherwise). Read the thermometer and status, wait, set the box target or control, measure/check the "
-        "transmission map and focus; read past runs, their analyst findings, the Temperature agent's messages and "
-        "the Scientist report. Every action goes through the lab's permissions and limits."))
+        "otherwise). Read the thermometer and status, wait, set the box target or control, set one manual cooler power "
+        "(set_duty), measure/check the transmission map and focus; read past runs, their analyst findings, the "
+        "Temperature agent's messages and the Scientist report. To hold the box at a temperature for a while, use "
+        "start_hold(target, duration_s): a PC-side controller then sets the cooler every few seconds in the "
+        "background; follow it with hold_status and end it with stop_hold (the box's own PID takes over). While a hold "
+        "runs, only the read tools, hold_status and stop_hold work. Every action goes through the lab's permissions "
+        "and limits."))
     human = human or Human(approver=ask_tty)
+    lock = threading.RLock()
+    hold = {"thread": None, "stop": None, "progress": {}, "info": {}}
+
+    def running() -> bool:
+        """Is a hold running?"""
+        return hold["thread"] is not None and hold["thread"].is_alive()
+
+    def stop_running_hold() -> bool:
+        """Stop a running hold and wait (MCP stop_wait_s at most) for its set_duty(-1); True if one was running."""
+        if not running():
+            return False
+        hold["stop"].set()
+        hold["thread"].join(SETTINGS["stop_wait_s"])
+        return True
+
+    atexit.register(stop_running_hold)            # server end / client gone: the hold cancels manual mode
 
     def note(tool: str, args: dict, text: str, level: str = "info") -> None:
         """The note of one tool call (actor "mcp")."""
-        door.note(f"tool {tool}({args}): {text[:SETTINGS['note_max_chars']]}", level=level)
+        with lock:
+            door.note(f"tool {tool}({args}): {text[:SETTINGS['note_max_chars']]}", level=level)
 
-    def call(tool: str, args: dict, run):
-        """Run one tool body: the result as plain JSON with a note, or a ToolError with a clear text and a note."""
+    def call(tool: str, args: dict, run, locked: bool = True):
+        """Run one tool body (under the lock unless locked is False): the result as plain JSON with a note, or a
+        ToolError with a clear text and a note."""
         try:
-            result = plain(run())
+            with lock if locked else nullcontext():
+                result = plain(run())
         except ToolError:
             raise
         except PermissionError as error:
@@ -100,7 +163,9 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
         return result
 
     def act(name: str, args: dict, run):
-        """A lab action: the human's approval first (HUMAN mode), then SafeLab."""
+        """A lab action: refused while a hold runs, then the human's approval (HUMAN mode), then SafeLab."""
+        if running():
+            raise PermissionError(f"{name}: a hold is running, stop_hold first")
         if not human.review(door, "mcp client", [(name, args)], "requested by the MCP client"):
             raise PermissionError(f"{name} refused by the human (HUMAN mode {human.mode!r})")
         return run()
@@ -175,6 +240,78 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
         return call("focus", args, lambda: {"eta": act("focus", args, lambda: door.focus(point))})
 
     @server.tool()
+    async def set_duty(duty: int, timeout_s: float = 10) -> dict:
+        """One manual cooler power: duty 0 .. max_duty (PWM of 1023) for timeout_s seconds, then the box's own PID
+        again; duty -1 ends manual mode at once. Only within the lab limits; refused while a hold runs."""
+        args = {"duty": duty, "timeout_s": timeout_s}
+        return call("set_duty", args, lambda: act("set_duty", args, lambda: door.set_duty(duty, timeout_s)))
+
+    @server.tool()
+    async def start_hold(target: float, duration_s: float, controller: str = "pid_kalman") -> dict:
+        """Hold the box at target (°C) for duration_s seconds with a PC-side controller (controller: "pid_kalman")
+        that sets the cooler power every few seconds; returns at once. One hold at a time; while it runs only the read
+        tools, hold_status and stop_hold work. The target has the same limits as set_target."""
+        args = {"target": target, "duration_s": duration_s, "controller": controller}
+
+        def run():
+            low, high = SETTINGS["min_hold_s"], SETTINGS["max_hold_s"]
+            if not low <= duration_s <= high:
+                raise PermissionError(f"start_hold: duration {duration_s:g} s is outside {low:g} .. {high:g} s "
+                                      "(MCP min_hold_s .. max_hold_s)")
+            if controller not in CONTROLLERS:
+                raise PermissionError(f"start_hold: unknown controller {controller!r}, expected one of {list(CONTROLLERS)}")
+
+            def begin():
+                # The target first, in this thread: the SafeLab checks (role, limits, read-only box) refuse at once.
+                door.set_target(target)
+                warning = target_vs_room(target, door.get_temperature().get("room"))
+                # The status before run_hold's first step (it fills the same keys).
+                stop, progress = threading.Event(), {"steps": 0, "elapsed_s": 0.0, "last_duty": None, "last_raw": None,
+                                                     "last_filtered": None, "csv": None}
+
+                def body():
+                    try:
+                        run_hold(Serialised(door, lock), CONTROLLERS[controller](), target, duration_s,
+                                 out_dir=hold_dir, lab_name="mcp", install_signals=False, stop=stop, progress=progress)
+                    except Exception as error:      # run_hold has cancelled manual mode before raising
+                        progress["stopped_by"] = f"failed: {type(error).__name__}: {error}"
+                    with lock:
+                        door.note(f"hold ended: {progress.get('stopped_by')}, {progress.get('steps')} steps, manual "
+                                  f"mode cancelled {progress.get('cancelled')}", level="info")
+
+                hold.update(stop=stop, progress=progress, info=args,
+                            thread=threading.Thread(target=body, name="mcp-hold", daemon=True))
+                hold["thread"].start()
+                return {"started": True, **args, **({"warning": warning} if warning else {})}
+            return act("start_hold", args, begin)
+        return call("start_hold", args, run)
+
+    @server.tool()
+    async def hold_status() -> dict:
+        """The hold: running, target, duration_s, controller, elapsed_s (lab time), steps, last_duty, last_raw,
+        last_filtered, csv (its log), and stopped_by and cancelled when it has ended; {"running": false} if there
+        was none."""
+        def run():
+            if not hold["info"]:
+                return {"running": False}
+            p, alive = hold["progress"], running()
+            status = {"running": alive, **hold["info"], **{k: p.get(k) for k in ("elapsed_s", "steps", "last_duty",
+                                                                               "last_raw", "last_filtered", "csv")}}
+            return status if alive else {**status, "stopped_by": p.get("stopped_by"), "cancelled": p.get("cancelled")}
+        return call("hold_status", {}, run, locked=False)
+
+    @server.tool()
+    async def stop_hold() -> dict:
+        """End the running hold at once; returns after the hold has given the cooler back to the box's own PID
+        (set_duty(-1)), with cancelled true if that went through."""
+        def run():
+            if not stop_running_hold():
+                return {"stopped": False, "running": False}
+            return {"stopped": True, "cancelled": bool(hold["progress"].get("cancelled")) and not running(),
+                    "stopped_by": hold["progress"].get("stopped_by")}
+        return call("stop_hold", {}, run, locked=False)       # not under the lock: the hold needs it to cancel
+
+    @server.tool()
     async def list_runs() -> dict:
         """Every run in the lab database: id, name, seed, start time."""
         return call("list_runs", {}, lambda: {"runs": state.query("SELECT id, name, seed, started FROM runs ORDER BY id")})
@@ -220,6 +357,7 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
         note("scientist_report", {}, f"read {len(text)} characters")
         return text
 
+    server.shutdown_hold = stop_running_hold      # the exit hook's function, for the self-test
     return server
 
 
@@ -227,7 +365,13 @@ if __name__ == "__main__":
     import sys
 
     if sys.argv[1:] != ["--test"]:
-        lab_state = LabState(ROOT / STATE["db_path"])
+        import signal
+
+        # SIGTERM / SIGHUP (client gone, terminal closed) end the process normally, so the exit hook stops a hold.
+        for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig is not None:
+                signal.signal(sig, lambda signum, frame: sys.exit(0))
+        lab_state = LabState(ROOT / STATE["db_path"], check_same_thread=False)
         build(SafeLab(make_lab(lab_state), "mcp", SETTINGS["role"]), lab_state).run("stdio")
         sys.exit(0)
 
@@ -235,7 +379,7 @@ if __name__ == "__main__":
     import socket
     import tempfile
 
-    from agents.core.lab_api import Lab, SimLab
+    from agents.core.lab_api import Lab, ReadOnlyError, SimLab
     from config import LAB_LIMITS
 
     # No network in the test: every socket connection fails loudly.
@@ -244,7 +388,7 @@ if __name__ == "__main__":
     socket.socket.connect = socket.socket.connect_ex = no_network
     socket.create_connection = socket.getaddrinfo = no_network
 
-    state = LabState(":memory:")
+    state = LabState(":memory:", check_same_thread=False)        # the hold thread writes to it too
     other = state.start_run("team_test", 0, {})
     state.add_message(other, 3720.0, "temperature_agent", "map_agent", "cooler problem", "kalman 20.40 C, target 20 C")
     state.add_finding(other, {"kind": "time within limit", "text": "The box was within ±0.03 °C for 68 % of the time.",
@@ -255,7 +399,8 @@ if __name__ == "__main__":
     tmp = tempfile.TemporaryDirectory()
     report = Path(tmp.name) / "report.md"
     report.write_text("# Scientist report\n\ntest\n")
-    server = build(door, state, Human("off"), report)
+    holds = Path(tmp.name) / "holds"                       # hold CSV logs (never results/)
+    server = build(door, state, Human("off"), report, hold_dir=holds)
     calls = 0
 
     async def call(name: str, args: dict | None = None):
@@ -273,7 +418,8 @@ if __name__ == "__main__":
         tools = sorted(t.name for t in await server.list_tools())
         print(f"tools: {tools}")
         assert tools == sorted(["get_temperature", "get_status", "get_log", "wait", "set_target", "set_control",
-                                "measure_map", "check_map", "focus", "list_runs", "run_summary", "findings", "messages"])
+                                "measure_map", "check_map", "focus", "list_runs", "run_summary", "findings", "messages",
+                                "set_duty", "start_hold", "hold_status", "stop_hold"])
         ok, t = await call("get_temperature")
         ok2, status = await call("get_status")
         print(f"get_temperature: {t}")
@@ -347,6 +493,110 @@ if __name__ == "__main__":
         for tool in server._tool_manager.list_tools():
             cells = [cell.cell_contents for cell in (tool.fn.__closure__ or ())]
             assert not any(isinstance(value, Lab) for value in cells), tool.name
+
+        await cooler_tools()
+
+    async def poll(until, timeout_s: float = 60.0) -> dict:
+        """hold_status until until(status) is true (wall clock, at most timeout_s)."""
+        end = time.monotonic() + timeout_s
+        while True:
+            ok, status = await call("hold_status")
+            assert ok
+            if until(status) or time.monotonic() > end:
+                return status
+            await asyncio.sleep(0.02)
+
+    def duty_log() -> list[str]:
+        """The lab's set_duty log lines."""
+        return [line for line in lab.get_log() if "set_duty" in line]
+
+    async def cooler_tools():
+        """set_duty, start_hold, hold_status and stop_hold on the simulated lab."""
+        assert await call("stop_hold") == (True, {"stopped": False, "running": False})
+        assert await call("hold_status") == (True, {"running": False})
+
+        # set_duty without a hold: within the limits, -1 gives the box PID back.
+        ok, answer = await call("set_duty", {"duty": 300, "timeout_s": 10})
+        assert ok and answer["manual"] and lab.box.manual_steps > 0
+        ok, answer = await call("set_duty", {"duty": -1})
+        assert ok and not answer["manual"] and lab.box.manual_steps == 0
+        ok, text = await call("set_duty", {"duty": 5000})
+        print(f"set_duty(5000): {text}")
+        assert not ok and "refused" in text and "outside" in text
+
+        # start_hold limits: duration, controller, target (SafeLab), all refused before any hold starts.
+        for args, expect in [({"target": 19.5, "duration_s": SETTINGS["min_hold_s"] - 1}, "min_hold_s"),
+                             ({"target": 19.5, "duration_s": SETTINGS["max_hold_s"] + 1}, "max_hold_s"),
+                             ({"target": 19.5, "duration_s": 60, "controller": "rag"}, "unknown controller"),
+                             ({"target": LAB_LIMITS["target_max_C"] + 1, "duration_s": 60}, "outside")]:
+            ok, text = await call("start_hold", args)
+            print(f"start_hold({args}): {text}")
+            assert not ok and "refused" in text and expect in text
+        assert (await call("hold_status"))[1] == {"running": False}
+
+        # A short hold (120 s of lab time) to its end.
+        t0 = lab.clock
+        ok, started = await call("start_hold", {"target": 19.5, "duration_s": 120})
+        print(f"start_hold(19.5, 120): {started}")
+        assert ok and started["started"] and started["target"] == 19.5
+        done = await poll(lambda st: not st["running"])
+        print(f"short hold done: {done}")
+        assert done["stopped_by"] == "completed" and done["cancelled"] and done["steps"] == 120 / CONTROLLER["period_s"]
+        assert lab.clock - t0 >= 120 and done["elapsed_s"] >= 120 - CONTROLLER["period_s"]
+        assert len(Path(done["csv"]).read_text().splitlines()) == done["steps"] + 1
+        assert duty_log()[-1].endswith("set_duty cancel") and lab.box.manual_steps == 0
+
+        # A long hold: status while it runs, every action tool refused, the read tools allowed, then stop_hold.
+        ok, started = await call("start_hold", {"target": 19.5, "duration_s": SETTINGS["max_hold_s"]})
+        assert ok
+        live = await poll(lambda st: st["steps"] >= 3)
+        print(f"long hold running: {live}")
+        assert live["running"] and live["last_duty"] is not None and live["last_raw"] is not None and \
+            "stopped_by" not in live
+        for name, args in [("start_hold", {"target": 19.0, "duration_s": 60}), ("wait", {"seconds": 5}),
+                           ("set_target", {"T": 19.0}), ("set_control", {"on": True}), ("measure_map", {}),
+                           ("check_map", {}), ("focus", {"point": 27}), ("set_duty", {"duty": 300})]:
+            ok, text = await call(name, args)
+            assert not ok and "a hold is running, stop_hold first" in text, (name, text)
+        print(f"while a hold runs, {name}: {text}")
+        for name, args in [("get_temperature", {}), ("get_status", {}), ("get_log", {"last_n": 2})]:
+            assert (await call(name, args))[0], name
+        ok, stopped = await call("stop_hold")
+        after = (await call("hold_status"))[1]
+        print(f"stop_hold: {stopped}; hold_status after: {after}")
+        assert ok and stopped == {"stopped": True, "cancelled": True, "stopped_by": "stopped"}
+        assert not after["running"] and after["stopped_by"] == "stopped" and after["steps"] < SETTINGS["max_hold_s"] / 5
+        assert duty_log()[-1].endswith("set_duty cancel") and lab.box.manual_steps == 0, "the box PID is back"
+        assert (await call("wait", {"seconds": 5}))[0], "action tools work again after the hold"
+
+        # The exit hook (atexit): it stops a running hold and cancels manual mode.
+        assert (await call("start_hold", {"target": 19.5, "duration_s": SETTINGS["max_hold_s"]}))[0]
+        await poll(lambda st: st["steps"] >= 1)
+        assert server.shutdown_hold() and (await call("hold_status"))[1]["cancelled"]
+        assert duty_log()[-1].endswith("set_duty cancel") and lab.box.manual_steps == 0
+
+        # Refusals: a read-only box, a role that may not set the target, the human check (approve_big).
+        class ReadOnlySim(SimLab):
+            """The simulated lab with a read-only box (as the real box without BOX_WRITE=1)."""
+            def set_target(self, T):
+                raise ReadOnlyError("set_target refused: box is read-only (test)")
+
+            def set_duty(self, duty, timeout_s=10):
+                raise ReadOnlyError("set_duty refused: box is read-only (test)")
+        servers = {"read-only box": build(SafeLab(ReadOnlySim(seed=0, state=state, run_name="read_only"), "mcp",
+                                                  "operator"), state, Human("off"), report, hold_dir=holds),
+                   "map_agent role": build(SafeLab(lab, "mcp", "map_agent"), state, Human("off"), report, hold_dir=holds),
+                   "approve_big, refuse all": build(door, state, Human("approve_big", lambda proposal: False), report,
+                                                    hold_dir=holds)}
+        for label, other_server in servers.items():
+            for name, args in [("start_hold", {"target": 19.5, "duration_s": 60}), ("set_duty", {"duty": 300})]:
+                try:
+                    await other_server.call_tool(name, args)
+                    raise AssertionError(f"{label}: {name} must be refused")
+                except ToolError as error:
+                    print(f"{label}, {name}: {error}")
+                    assert "refused" in str(error)
+        assert lab.box.manual_steps == 0 and not any(t.name == "mcp-hold" and t.is_alive() for t in threading.enumerate())
 
     asyncio.run(main())
     tmp.cleanup()

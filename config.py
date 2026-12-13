@@ -495,6 +495,9 @@ CONTROLLER = {
     # overrides (Q_T and Q_d are per step, so they scale with the step length) [estimate: THERMOSTAT x period_s / dt]
     "kalman": {"Q_T": THERMOSTAT["Q_T"] * 100, "Q_d": THERMOSTAT["Q_d"] * 100},
     "out_dir": "results/controller",           # one CSV per run (time, raw, filtered, target, duty)
+    # s, with a stop event (run_hold from the MCP server) the wait of each period is cut in slices this long, so a stop
+    # takes effect within one slice; whole seconds (the simulated lab waits whole seconds) [estimate]
+    "stop_slice_s": 1.0,
     # Self-test on the simulated box (it starts settled at DRIFT_TEST T0 = 20 C in a 20.8 C room; it can only cool):
     # a step to T0 + target_step_C, the hold judged after settle_s by the true temperature
     "test": {"seed": 0, "target_step_C": -0.5, "duration_s": 1800, "settle_s": 600,
@@ -511,6 +514,13 @@ MCP = {
     "run_name": "mcp_server",      # the server's run in the lab database (its actions and notes)
     "report": "results/report/report.md",    # the Scientist report, served as a resource
     "note_max_chars": 300,         # a tool's result is cut to this length in its note
+    # Cooler hold (start_hold runs agents.core.cooler_controller.run_hold in a background thread of the server)
+    "min_hold_s": 10,              # s, shortest hold one start_hold may ask for
+    "max_hold_s": 7200,            # s, longest hold one start_hold may ask for [estimate]
+    "stop_wait_s": 5.0,            # s, stop_hold (and the exit hook) waits at most this for the hold's set_duty(-1) [estimate]
+    # s, the hold thread sleeps this long after each lab call it made under the server's lock, so the tools get the
+    # lock between its calls [estimate]
+    "hold_yield_s": 0.001,
 }
 
 HUMAN = {
