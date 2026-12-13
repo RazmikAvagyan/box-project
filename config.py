@@ -436,6 +436,14 @@ LAB_LIMITS = {
     # PID gains anyone may set (set_pid, both labs; SafeLab refuses others), (min, max), inclusive. The box runs Kp 200,
     # Ki 4, Kd 40; the gain searches went up to Kp 2500, Ki 2 (PID_TUNING) [estimate]
     "pid_limits": {"kp": (0.0, 10000.0), "ki": (0.0, 10.0), "kd": (0.0, 1000.0)},
+    # Manual cooler power (set_duty, both labs; SafeLab refuses others): duty 0 .. max_duty (an integer; -1 = cancel
+    # manual mode); max is the 10-bit PWM full scale, max_duty the lower limit actually allowed [estimate: for safety]
+    "duty_limits": {"min": 0, "max": 1023, "max_duty": 600},
+    # s, how long one set_duty holds before the box's own PID takes over (the firmware accepts 1 .. 60) [estimate]
+    "timeout_limits": {"min": 1, "max": 30},
+    # C, SafeLab passes set_duty only while the box (Kalman / filtered) is inside this range, else it cancels manual
+    # mode and refuses [estimate: the target range]
+    "duty_box_range_C": (15.0, 30.0),
 }
 
 REAL_BOX = {
@@ -460,13 +468,37 @@ REAL_BOX = {
     # [source: box web page, 2026-11-26; the PID path verified on the box 2026-11-26]. No on/off endpoint.
     "target_path": "/api/set",
     "pid_path": "/api/pid",
+    # Manual cooler power: JSON {"duty": 0 .. 1023 or -1 (cancel), "timeout_s": 1 .. 60}; after timeout_s without a new
+    # call the box's own PID takes over (watchdog); the status JSON says "manual" [source: new box firmware, 2026-12]
+    "output_path": "/api/output",
     # Box writes only with BOX_WRITE=1 in .env; anything else (or no line) = read-only, so nothing writes by accident:
-    # set_target / set_control / set_pid raise ReadOnlyError, SafeLab reports a refused action [source: lab, 2026-11-27,
+    # set_target / set_control / set_pid / set_duty raise ReadOnlyError, SafeLab reports a refused action [source: lab, 2026-11-27,
     # cooler broken]
     "read_only": os.environ.get("BOX_WRITE", "").strip() != "1",
     # No off switch on the box: "control off" sets this target, above the box temperature, so the cooler stays idle
     # (PWM 0); "control on" sets the remembered target back.
     "off_target_C": LAB_LIMITS["target_max_C"],
+}
+
+CONTROLLER = {
+    # agents/core/cooler_controller.py: a PC-side controller that drives the cooler through set_duty every period_s;
+    # the box's own PID only takes over when the PC stops (after timeout_periods x period_s without a call)
+    "period_s": 5.0,               # s, one reading and one set_duty this often [estimate]
+    "timeout_periods": 3,          # set_duty timeout_s = this x period_s (3 missed periods) [estimate]
+    # PID on the Kalman-filtered temperature, one update per period_s (gains per update, error e = T - target in C,
+    # duty clipped to 0 .. LAB_LIMITS max_duty) [estimate: tuned in the cooler_controller self-test on the simulated box]
+    "Kp": 3000.0,
+    "Ki": 36.0,
+    "Kd": 0.0,
+    "freeze_integral_when_saturated": True,   # anti-windup: no integral build-up while the duty sits at 0 or max [estimate]
+    # Kalman filter of thermostat.py on the raw reading, stepped once per period_s: the THERMOSTAT settings with these
+    # overrides (Q_T and Q_d are per step, so they scale with the step length) [estimate: THERMOSTAT x period_s / dt]
+    "kalman": {"Q_T": THERMOSTAT["Q_T"] * 100, "Q_d": THERMOSTAT["Q_d"] * 100},
+    "out_dir": "results/controller",           # one CSV per run (time, raw, filtered, target, duty)
+    # Self-test on the simulated box (it starts settled at DRIFT_TEST T0 = 20 C in a 20.8 C room; it can only cool):
+    # a step to T0 + target_step_C, the hold judged after settle_s by the true temperature
+    "test": {"seed": 0, "target_step_C": -0.5, "duration_s": 1800, "settle_s": 600,
+             "max_mean_error_C": 0.05},    # C, mean |T_true - target| after settle_s must stay below this [estimate]
 }
 
 MCP = {

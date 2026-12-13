@@ -3,8 +3,9 @@ stand_in.py - a read-only stand-in for the box web API and the room server on 12
 
 GET <base>/api/status gives box JSON (temperature, filtered, target, duty 0: the cooler is off) and GET <base>/room the
 room server JSON with the configured channel; every other request (any POST) gets 405. With writable=True, POSTs to
-REAL_BOX target_path ({"target": T}, changes the status target) and pid_path ({"kp", "ki", "kd"}) are accepted and
-recorded in server.posts as (path, body). With server.box_down set, a box GET is closed without an answer (the box gone
+REAL_BOX target_path ({"target": T}, changes the status target), pid_path ({"kp", "ki", "kd"}) and output_path
+({"duty", "timeout_s"}: sets the status "manual" flag and duty, -1 cancels; answered with the new state) are accepted and
+recorded in server.posts as (path, body); the status then also says "manual" (false at the start). With server.box_down set, a box GET is closed without an answer (the box gone
 from the Wi-Fi; tests). Never contacts a real address.
 """
 
@@ -20,8 +21,10 @@ from config import REAL_BOX
 def start(box_C: float, target_C: float, room_C: float, probe_C: float,
           writable: bool = False) -> tuple[HTTPServer, str, str]:
     """Start the stand-in in a background thread; returns (server, box status URL, room URL). writable: accept the
-    target and PID POSTs (else every POST gets 405). Stop with server.shutdown() and server.server_close()."""
+    target, PID and output POSTs (else every POST gets 405). Stop with server.shutdown() and server.server_close()."""
     box = {"temperature": box_C, "filtered": box_C, "target": target_C, "duty": 0}
+    if writable:
+        box["manual"] = False
     room = {"channels": [{"name": REAL_BOX["room_channel"], "latest": {
         "temperature": room_C, "external_temperature": probe_C, "humidity": 40.0, "at": "2026-11-27T10:00:00Z"}}]}
 
@@ -42,7 +45,7 @@ def start(box_C: float, target_C: float, room_C: float, probe_C: float,
             self.wfile.write(data)
 
         def do_POST(self):
-            if not writable or self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"]):
+            if not writable or self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"], REAL_BOX["output_path"]):
                 self.send_response(405)                  # read-only
                 self.end_headers()
                 return
@@ -50,9 +53,15 @@ def start(box_C: float, target_C: float, room_C: float, probe_C: float,
             self.server.posts.append((self.path, body))
             if self.path == REAL_BOX["target_path"]:
                 box["target"] = body["target"]
+            answer = b""
+            if self.path == REAL_BOX["output_path"]:            # manual cooler power; -1 gives the box's PID back
+                box["manual"] = body["duty"] != -1
+                box["duty"] = body["duty"] if box["manual"] else 0
+                answer = json.dumps({"ok": True, "manual": box["manual"], "duty": box["duty"]}).encode()
             self.send_response(200)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Length", str(len(answer)))
             self.end_headers()
+            self.wfile.write(answer)
 
         def log_message(self, *args):
             pass
@@ -89,6 +98,10 @@ if __name__ == "__main__":
         urllib.request.urlopen(urllib.request.Request(base + path, data=json.dumps(body).encode()), timeout=2)
     assert json.load(urllib.request.urlopen(box_url, timeout=2))["target"] == 21.5
     assert [p for p, _ in server.posts] == [REAL_BOX["target_path"], REAL_BOX["pid_path"]]
+    request = urllib.request.Request(base + REAL_BOX["output_path"], data=json.dumps({"duty": 300, "timeout_s": 10}).encode())
+    assert json.load(urllib.request.urlopen(request, timeout=2)) == {"ok": True, "manual": True, "duty": 300}
+    assert json.load(urllib.request.urlopen(box_url, timeout=2))["manual"] is True
+    assert "manual" not in status, "the read-only stand-in's status is unchanged"
     server.shutdown()
     server.server_close()
     print(f"stand-in box {status}, room channel {channels[0]['name']}: ok")

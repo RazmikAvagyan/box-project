@@ -224,6 +224,7 @@ class Thermostat:
         self.pid = PID(s["Kp"], s["Ki"], s["Kd"], s["duty_max"], s["freeze_integral_when_saturated"])
         self.T, self.target, self.control, self.use_kalman = T_start, target, control, use_kalman
         self.duty = 0
+        self.manual_duty, self.manual_steps = 0, 0          # set_manual: a fixed duty for manual_steps more loops
         self.z = self.x = None
         # Slow extra heat dP (Ornstein-Uhlenbeck): each step keeps a fraction a of the old value and
         # adds fresh noise, so dP stays at std P_dist_std and forgets itself over P_dist_tau_s.
@@ -232,13 +233,22 @@ class Thermostat:
         self.a = np.exp(-s["dt"] / s["P_dist_tau_s"])
         self.dP = self.rng_dist.normal(0.0, s["P_dist_std"])
 
+    def set_manual(self, duty: int, seconds: float) -> None:
+        """Manual cooler power: duty (0..duty_max) for seconds, then the PID (or duty 0 with control off) again;
+        duty -1 cancels at once. The PID is not updated while manual, it goes on from its old state [estimate: the
+        firmware code was not checked]."""
+        self.manual_duty, self.manual_steps = duty, 0 if duty == -1 else int(round(seconds / self.s["dt"]))
+
     def step(self) -> None:
         """One loop: read the sensor (z), filter (x), set the duty, then move the true temperature T by dt."""
         s = self.s
         self.z = self.sensor.read(self.T)
         self.x = self.kalman.update(self.z, self.duty)      # duty is still the one sent last step
         measured = self.x if self.use_kalman else self.z
-        self.duty = self.pid.update(measured - self.target) if self.control else 0
+        if self.manual_steps > 0:
+            self.duty, self.manual_steps = self.manual_duty, self.manual_steps - 1
+        else:
+            self.duty = self.pid.update(measured - self.target) if self.control else 0
         self.T = self.box.step(self.T, self.duty) + self.dP / s["C"] * s["dt"]
         self.dP = self.a * self.dP + np.sqrt(1 - self.a * self.a) * self.rng_dist.normal(0.0, s["P_dist_std"])
 

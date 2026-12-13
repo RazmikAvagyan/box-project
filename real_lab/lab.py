@@ -1,9 +1,9 @@
 """
 lab.py - RealLab: the real box behind the same interface as the simulated lab (agents.core.lab_api.Lab).
 
-The thermometer, the status, set_target, set_control and set_pid talk to the box web API (REAL_BOX "url" = BOX_URL from
-.env, the status JSON; targets are POSTed as {"target": T} to REAL_BOX "target_path", PID gains as {"kp", "ki", "kd"} to
-"pid_path", on the same host). Writes only with BOX_WRITE=1 in .env (REAL_BOX read_only False), else ReadOnlyError.
+The thermometer, the status, set_target, set_control, set_pid and set_duty talk to the box web API (REAL_BOX "url" =
+BOX_URL from .env, the status JSON; targets are POSTed as {"target": T} to REAL_BOX "target_path", PID gains as {"kp",
+"ki", "kd"} to "pid_path", manual cooler power as {"duty", "timeout_s"} to "output_path", on the same host). Writes only with BOX_WRITE=1 in .env (REAL_BOX read_only False), else ReadOnlyError.
 The box has no on/off endpoint: set_control(False) sets REAL_BOX "off_target_C" (above the box temperature, so the cooler
 stays idle, PWM 0) and keeps the last target; set_control(True) sets that target back. The room temperature comes from
 ROOM_URL (the room channel, read at most every room_interval_s).
@@ -36,7 +36,7 @@ import numpy as np
 
 from agents.core.lab_api import SETTINGS as SIM
 from agents.core.lab_api import Lab, LabError, ReadOnlyError
-from agents.core.safe_lab import pid_outside
+from agents.core.safe_lab import duty_outside, pid_outside
 from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
@@ -202,10 +202,10 @@ class RealLab(Lab):
         return reading
 
     def get_status(self) -> dict:
-        """Time, filtered temperature, target, control (None if the box does not say), duty; no map yet."""
+        """Time, filtered temperature, target, control and manual (None if the box does not say), duty; no map yet."""
         box = self._box()
         status = {"time_s": self.clock, "kalman": float(box["filtered"]), "target": float(box["target"]),
-                  "control": box.get("control"), "duty": int(box["duty"]),
+                  "control": box.get("control"), "manual": box.get("manual"), "duty": int(box["duty"]),
                   "map_age_s": None if self.map_time is None else self.clock - self.map_time,
                   "last_check": self.last_check, "last_eta": self.last_eta}
         self._log("get_status")
@@ -256,6 +256,19 @@ class RealLab(Lab):
         self._request(urljoin(self.box_url, self.s["pid_path"]), gains)
         self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
         self._record(self.clock, "set_pid", gains, None)
+
+    def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
+        """Manual cooler power (POST {"duty", "timeout_s"} to output_path, never retried): the box holds duty for
+        timeout_s, then its own PID takes over; -1 cancels manual mode. Refused if read-only; ValueError outside
+        LAB_LIMITS duty_limits / timeout_limits. Returns the box's JSON answer."""
+        self._writable(f"set_duty({duty!r}, {timeout_s:g})")
+        if duty_outside(duty, timeout_s):
+            raise ValueError(f"set_duty: {duty_outside(duty, timeout_s)}")
+        body = {"duty": duty, "timeout_s": timeout_s}
+        answer = self._request(urljoin(self.box_url, self.s["output_path"]), body)
+        self._log(f"set_duty {duty} for {timeout_s:g} s" if duty != -1 else "set_duty cancel")
+        self._record(self.clock, "set_duty", body, answer)
+        return answer
 
     def open_hardware(self, slm=None, camera=None) -> None:
         """Open the SLM and camera (given ones, e.g. for a test, or HARDWARE's) and take the warm-up frames; nothing if
@@ -462,7 +475,8 @@ if __name__ == "__main__":
 
     class StandInBox(BaseHTTPRequestHandler):
         """GET /api/status and /room; POST {"target": T} to the target path changes the status, POST {"kp", "ki", "kd"}
-        to the PID path is recorded; other POSTs get 404.
+        to the PID path is recorded, POST {"duty", "timeout_s"} to the output path sets "manual" (and the duty) and is
+        answered with the new state; other POSTs get 404.
         While flaky["timeouts"] > 0 a status GET is answered by nothing (a box Wi-Fi dropout)."""
 
         def _send(self, body: dict) -> None:
@@ -484,12 +498,17 @@ if __name__ == "__main__":
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(("POST", self.path, body))
-            if self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"]):   # no other write path we use
-                self.send_response(404)
+            if self.path not in (REAL_BOX["target_path"], REAL_BOX["pid_path"], REAL_BOX["output_path"]):
+                self.send_response(404)                             # no other write path we use
                 self.end_headers()
                 return
             if self.path == REAL_BOX["target_path"]:
                 box["target"] = body["target"]
+            if self.path == REAL_BOX["output_path"]:
+                box["manual"] = body["duty"] != -1
+                box["duty"] = body["duty"] if box["manual"] else 412
+                self._send({"ok": True, "manual": box["manual"], "duty": box["duty"]})
+                return
             self._send({})
 
         def log_message(self, *args):
@@ -532,7 +551,13 @@ if __name__ == "__main__":
         raise AssertionError("set_pid on a read-only box must raise ReadOnlyError")
     except ReadOnlyError as error:
         print(f"read-only box, set_pid: {error}")
-    for name, args in [("set_target", (20.0,)), ("set_control", (False,)), ("set_pid", (200.0, 4.0, 40.0))]:
+    try:
+        read_only.set_duty(300, 10)
+        raise AssertionError("set_duty on a read-only box must raise ReadOnlyError")
+    except ReadOnlyError as error:
+        print(f"read-only box, set_duty: {error}")
+    for name, args in [("set_target", (20.0,)), ("set_control", (False,)), ("set_pid", (200.0, 4.0, 40.0)),
+                       ("set_duty", (300, 10))]:
         try:
             getattr(SafeLab(read_only, "operator"), name)(*args)
             raise AssertionError(f"{name} on a read-only box must be refused")
@@ -572,6 +597,26 @@ if __name__ == "__main__":
     assert len([r for r in requests if r[0] == "POST"]) == posts_before
     assert state.query("SELECT args FROM actions WHERE action = 'set_pid'")[0]["args"] == \
         '{"kp": 800.0, "ki": 0.5, "kd": 40.0}'
+
+    # Manual cooler power: {"duty", "timeout_s"} to the output path, the box's answer returned, "manual" in the status;
+    # -1 cancels; out of range sends nothing.
+    assert lab.get_status()["manual"] is None, "the box does not say yet"
+    answer = operator.set_duty(300, 10)
+    duty_posts = [(path, body) for kind, path, body in requests if kind == "POST" and path == REAL_BOX["output_path"]]
+    print(f"set_duty: {duty_posts}, answer {answer}")
+    assert duty_posts == [(REAL_BOX["output_path"], {"duty": 300, "timeout_s": 10})]
+    assert answer == {"ok": True, "manual": True, "duty": 300}
+    status = lab.get_status()
+    assert status["manual"] is True and status["duty"] == 300
+    assert lab.set_duty(-1)["manual"] is False and lab.get_status()["manual"] is False
+    posts_before = len([r for r in requests if r[0] == "POST"])
+    for duty, timeout_s in [(LAB_LIMITS["duty_limits"]["max_duty"] + 1, 10), (-2, 10), (300, 0), (300, 61)]:
+        try:
+            lab.set_duty(duty, timeout_s)
+            raise AssertionError(f"set_duty({duty}, {timeout_s}) must raise ValueError")
+        except ValueError as error:
+            print(f"set_duty({duty}, {timeout_s}): {error}")
+    assert len([r for r in requests if r[0] == "POST"]) == posts_before
     assert [a["args"] for a in state.query("SELECT args FROM actions WHERE action = 'set_control'")] == \
         ['{"on": true}', '{"on": false}', '{"on": true}']
     warnings = state.query("SELECT actor, text FROM notes WHERE level = 'warning' AND text LIKE '%can only cool%'")

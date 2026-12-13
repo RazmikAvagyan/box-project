@@ -2,7 +2,7 @@
 lab_api.py - the lab interface every lab provides, and the simulated lab.
 
 Lab is the interface (the agents use nothing else, always through agents.core.safe_lab.SafeLab): wait, clock,
-get_temperature, get_status, set_target, set_control, set_pid, measure_map, check_map, focus, note, actor, run_id, plus
+get_temperature, get_status, set_target, set_control, set_pid, set_duty, measure_map, check_map, focus, note, actor, run_id, plus
 truth() (the true temperature, for plots only: on the simulated lab, None on a real one), get_log() and n_points (the
 camera points, None if unknown). Two labs implement it: SimLab here and real_lab.lab.RealLab (the real box).
 A hardware failure raises LabError; the team graph puts the lab in its safe state and goes on.
@@ -27,9 +27,9 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
-from agents.core.safe_lab import pid_outside
+from agents.core.safe_lab import duty_outside, pid_outside
 from box_simulation import thermostat
-from config import BASELINE, DRIFT_TEST, LAB_API, OPTICS, STATE
+from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, STATE
 from optics_simulation import ggs, lab, metrics
 
 SETTINGS = {**DRIFT_TEST, **LAB_API}   # same lab, camera, GGS, box and sample settings as drift_test
@@ -86,6 +86,11 @@ class Lab(ABC):
     @abstractmethod
     def set_pid(self, kp: float, ki: float, kd: float) -> None:
         """New PID gains of the box (ValueError outside LAB_LIMITS pid_limits)."""
+
+    @abstractmethod
+    def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
+        """Manual cooler power duty (0 .. max_duty) for timeout_s, then the box's PID again; -1 cancels manual mode
+        (ValueError outside LAB_LIMITS duty_limits / timeout_limits). Returns the lab's answer."""
 
     @abstractmethod
     def measure_map(self) -> dict:
@@ -215,6 +220,17 @@ class SimLab(Lab):
         self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
         self._record(self.clock, "set_pid", {"kp": kp, "ki": ki, "kd": kd}, None)
 
+    def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
+        """Manual cooler power for timeout_s of lab time, then the simulated PID again; -1 cancels (ValueError outside
+        the limits). Returns {"duty", "timeout_s", "manual"}."""
+        if duty_outside(duty, timeout_s):
+            raise ValueError(f"set_duty: {duty_outside(duty, timeout_s)}")
+        self.box.set_manual(duty, timeout_s)
+        answer = {"duty": duty, "timeout_s": timeout_s, "manual": duty != -1}
+        self._log(f"set_duty {duty} for {timeout_s:g} s" if duty != -1 else "set_duty cancel")
+        self._record(self.clock, "set_duty", {"duty": duty, "timeout_s": timeout_s}, answer)
+        return answer
+
     def measure_map(self) -> dict:
         """Take L photos of the current sample and recover the map with GGS; takes measure_map_s of lab time.
 
@@ -329,4 +345,21 @@ if __name__ == "__main__":
     # Without control the box only warms toward T_room + P_internal / G (about 20.9 C), about +0.5 C in 30 min,
     # small against T_c = 1.6 C, so the old map keeps about 0.6. It must still count as stale [estimate].
     assert r2 < BASELINE["check_threshold"], "the old map should be stale after the box warmed up"
+    # Manual cooler power: the duty holds for timeout_s, then the PID takes over; -1 cancels at once; limits checked.
+    api.set_duty(500, 5)
+    api.wait(3)
+    assert api.get_status()["duty"] == 500 and api.box.manual_steps > 0
+    api.wait(3)
+    assert api.box.manual_steps == 0, "after timeout_s the PID takes over"
+    api.set_duty(500, 30)
+    api.wait(1)
+    api.set_duty(-1)
+    api.wait(1)
+    assert api.box.manual_steps == 0 and api.get_status()["duty"] != 500, "a cancel gives the PID back at once"
+    for duty, timeout_s in [(LAB_LIMITS["duty_limits"]["max_duty"] + 1, 5), (300, 0), (300, 31)]:
+        try:
+            api.set_duty(duty, timeout_s)
+            raise AssertionError(f"set_duty({duty}, {timeout_s}) must raise")
+        except ValueError as error:
+            print(f"set_duty out of range: {error}")
     print("lab_api.py self-test passed")
