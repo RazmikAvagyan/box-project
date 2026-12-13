@@ -5,11 +5,15 @@ The Map agent works on SafeLab(RealLab): the real SLM, camera and laser (laser s
 temperatures only read (REAL_BOX read_only: box writes are refused). Every step_s it takes one focus photo at
 focus_point; its loop runs every check_every_s (and on a watchdog alarm) and decides with its brain (REAL_AGENT_RUN
 brain: an AI provider, or "rules" for the baseline). Everything goes into the lab database under the run name
-real_agent_<brain>_<date_time> (actions, AI decisions with their reasons, focus etas, maps, checks, thermometer rows, a
+real_agent_<brain>_<date_time>, or real_agent_<brain>_<label>_<date_time> with --label (actions, AI decisions with their reasons, focus etas, maps, checks, thermometer rows, a
 step note with the SLM, box and room temperatures). One line per step is printed; Ctrl+C or an error (e.g. the box
 missing max_box_misses reads in a row) stops the run cleanly (SLM blanked and closed, camera closed) and the analysis
 still runs on what was recorded; summary.json says how it stopped (stopped_by "completed", "ctrl_c" or "error: ...")
 and the exit code is 1 after an error.
+
+Start check, printed before the first map: the box, room and SLM temperatures. With --expect_box_C / --expect_slm_C a
+reading more than start_tolerance_C away gives a warning and a y/N question (--yes skips it); "N" stops before the
+first map (stopped_by "declined at start check"). The start values go into summary.json.
 
 Afterwards: the data analyst (same brain) on the run, the Scientist's review (same brain), and one plot (eta over time
 with the maps and checks, the checks, the temperatures), in results/real_box/agent_runs/<run name>/ (fake devices:
@@ -17,6 +21,7 @@ results/hardware_test_fake/agent_runs/), with steps.csv and usage.json (AI calls
 
 python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
 python -m agents.map_agent.real_run --brain rules          the rules baseline
+python -m agents.map_agent.real_run --brain rules --label box_open --expect_box_C 22.4   named run with a start check
 python -m agents.map_agent.real_run --fake --brain fake --duration_s 120   at home: fake devices, stand-in box, no network
 python -m agents.map_agent.real_run --test                 self-test: the stand-in box goes down mid-run (temp folders)
 """
@@ -26,6 +31,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sys
 import traceback
 from datetime import datetime
@@ -58,13 +64,46 @@ def step_line(step: dict) -> str:
             f"room {fmt(step['room_C'], '.2f')} C  agent: {step['action']}")
 
 
+class StartDeclined(Exception):
+    """The start check warned and the answer was not "y"."""
+
+
+def label_arg(text: str) -> str:
+    """--label: letters, digits and underscores only (it goes into the folder name)."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", text):
+        raise argparse.ArgumentTypeError(f"label {text!r}: use letters, digits and underscores only")
+    return text
+
+
+def start_check(start: dict, expect_box_C: float | None, expect_slm_C: float | None,
+                tolerance_C: float) -> list[str]:
+    """Warnings for the start readings (box_C, slm_C in C, None if unknown) that differ from the expected values by
+    more than tolerance_C; an empty list if all is well or nothing is expected."""
+    warnings = []
+    for name, key, expected in (("box", "box_C", expect_box_C), ("SLM", "slm_C", expect_slm_C)):
+        if expected is None:
+            continue
+        value = start[key]
+        if value is None:
+            warnings.append(f"{name} temperature unknown, expected {expected:.2f} C")
+        elif abs(value - expected) > tolerance_C:
+            warnings.append(f"{name} temperature {value:.2f} C, expected {expected:.2f} C "
+                            f"(differs by {value - expected:+.2f} C, more than {tolerance_C:g} C)")
+    return warnings
+
+
 def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"],
-        map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"]) -> tuple[Path, str]:
-    """One run; returns (its output folder, how it stopped: "completed", "ctrl_c" or "error: ..."). map_L_ratio and
-    phase_scale: this run's map patterns per input and SLM phase scale (the hardware settings passed to RealLab)."""
+        map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"],
+        label: str | None = None, expect_box_C: float | None = None, expect_slm_C: float | None = None,
+        start_tolerance_C: float = SETTINGS["start_tolerance_C"], yes: bool = False) -> tuple[Path, str]:
+    """One run; returns (its output folder, how it stopped: "completed", "ctrl_c", "declined at start check" or
+    "error: ..."). map_L_ratio and phase_scale: this run's map patterns per input and SLM phase scale (the hardware
+    settings passed to RealLab). label: added to the run name; expect_box_C / expect_slm_C: the start check (C),
+    yes: no y/N question on a start warning."""
     s = SETTINGS
     fake_box = fake is True                              # --fake: the stand-in box and room on 127.0.0.1
-    run_name = f"real_agent_{brain}_{datetime.now():%Y-%m-%d_%H-%M}" + ("_fake" if fake_box else "")
+    run_name = (f"real_agent_{brain}_" + (f"{label}_" if label else "") + f"{datetime.now():%Y-%m-%d_%H-%M}"
+                + ("_fake" if fake_box else ""))
     server = None
     if fake_box:
         server, box_url, room_url = stand_in.start(s["stand_in_box_C"], s["stand_in_target_C"], s["stand_in_room_C"],
@@ -84,13 +123,25 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
         task.agent.safety = SafetyCheck(state, lab.run_id, {"min_map_gap_s": s["min_map_gap_s"]})
     if task.agent.watchdog is not None:
         task.agent.watchdog = Watchdog(state, lab.run_id, off=s["watchdog_off"])
-    steps, kind, stopped_by = [], "real", "completed"
-    print(f"run {run_name}: brain {brain}, grid {s['grid']} (N {lab.N}), L = {map_L_ratio} N, phase scale "
-          f"{phase_scale:g}, focus point {s['focus_point']} every {s['step_s']} s, check every {s['check_every_s']} s, "
-          f"maps at least {s['min_map_gap_s']} s apart, alarms off: {', '.join(s['watchdog_off']) or 'none'}, {duration_s / 60:.0f} min. "
+    steps, kind, stopped_by, start = [], "real", "completed", None
+    print(f"run {run_name}: " + (f"label {label}, " if label else "") + f"brain {brain}, grid {s['grid']} (N {lab.N}), "
+          f"L = {map_L_ratio} N, phase scale {phase_scale:g}, focus point {s['focus_point']} every {s['step_s']} s, "
+          f"check every {s['check_every_s']} s, maps at least {s['min_map_gap_s']} s apart, alarms off: {', '.join(s['watchdog_off']) or 'none'}, {duration_s / 60:.0f} min. "
           "Laser is switched on by hand. Wear goggles. Ctrl+C stops the run.")
     try:
-        task.start()                                     # opens the SLM and camera, warm-up, the first map
+        lab.open_hardware()                              # SLM and camera, warm-up (the first map would open them)
+        reading = lab.get_temperature()
+        start = {"box_C": reading["kalman"], "room_C": reading["room"], "slm_C": lab.slm_temperature(),
+                 "expect_box_C": expect_box_C, "expect_slm_C": expect_slm_C, "tolerance_C": start_tolerance_C}
+        fmt = lambda v: "-" if v is None else f"{v:.2f}"
+        print(f"start check: box {fmt(start['box_C'])} C, room {fmt(start['room_C'])} C, SLM {fmt(start['slm_C'])} C")
+        warnings = start_check(start, expect_box_C, expect_slm_C, start_tolerance_C)
+        start["warnings"] = warnings
+        for warning in warnings:
+            print(f"WARNING: {warning}")
+        if warnings and not yes and input("Start the run anyway? [y/N] ").strip().lower() != "y":
+            raise StartDeclined
+        task.start()                                     # the first map
         kind = "fake" if isinstance(lab._slm, FakeSLM) else "real"
         k = 0
         while lab.clock < duration_s:
@@ -114,6 +165,9 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             lab.note(f"step: eta {step['eta']:.2f}, SLM {step['slm_C']:.2f} C, box {step['box_C']:.2f} C, room "
                      + ("-" if step["room_C"] is None else f"{step['room_C']:.2f}") + " C")
             print(step_line(step))
+    except StartDeclined:
+        stopped_by = "declined at start check"
+        print("not started: the start check was declined")
     except KeyboardInterrupt:
         stopped_by = "ctrl_c"
         print("\nstopped by Ctrl+C: closing the SLM and camera, then the analysis of what was recorded")
@@ -130,7 +184,7 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             server.server_close()
     run_settings = {"map_L_ratio": map_L_ratio, "phase_scale": phase_scale, "grid": s["grid"], "focus_point": s["focus_point"],
                     "check_every_s": s["check_every_s"], "min_map_gap_s": s["min_map_gap_s"],
-                    "watchdog_off": list(s["watchdog_off"])}
+                    "watchdog_off": list(s["watchdog_off"]), "label": label, "start": start}
     return finish(run_name, state, task, lab, steps, brain, duration_s, kind, run_settings, stopped_by), stopped_by
 
 
@@ -196,11 +250,29 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
 
 def self_test() -> None:
     """The stand-in box goes down (closes every status request) mid-run: the run stops with LabError after
-    max_box_misses missed reads, and steps.csv, summary.json (stopped_by "error: ...") and the plot are still saved.
+    max_box_misses missed reads, and steps.csv, summary.json (stopped_by "error: ...") and the plot are still saved;
+    the run has a label (in the folder name and summary.json) and a start check that passes. The start check warns on
+    a reading too far from the expected one, and a second run answered "n" stops before the first map.
     Fake devices and brain, a temporary lab database and output folder (never the lab database or results/)."""
+    import builtins
     import tempfile
     import threading
     global SETTINGS
+    tol = SETTINGS["start_tolerance_C"]
+    near = {"box_C": SETTINGS["stand_in_box_C"] + tol / 2, "slm_C": 25.0 - tol / 2}
+    assert start_check(near, SETTINGS["stand_in_box_C"], 25.0, tol) == []
+    assert start_check(near, None, None, tol) == []
+    far = start_check({"box_C": 23.5, "slm_C": 25.0}, SETTINGS["stand_in_box_C"], 25.0, tol)
+    assert len(far) == 1 and far[0].startswith("box temperature 23.50 C"), far
+    assert len(start_check({"box_C": 22.4, "slm_C": None}, None, 25.0, tol)) == 1
+    for bad in ("box open", "a-b", ""):
+        try:
+            label_arg(bad)
+            raise AssertionError(f"label {bad!r} accepted")
+        except argparse.ArgumentTypeError:
+            pass
+    assert label_arg("box_half2") == "box_half2"
+    print(f"start check: close readings pass, far one warns: {far[0]}")
     start = stand_in.start
     down_after_s = 45                                    # s, after the first map and a step or two
 
@@ -212,7 +284,8 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         stand_in.start, SETTINGS = start_and_fail_later, {**SETTINGS, "fake_out_dir": tmp}
         try:
-            out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"))
+            out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"), label="self_test",
+                                  expect_box_C=SETTINGS["stand_in_box_C"], expect_slm_C=25.0)
         finally:
             stand_in.start = start
         summary = json.loads((out / "summary.json").read_text())
@@ -222,6 +295,22 @@ def self_test() -> None:
         assert stopped_by == summary["stopped_by"] and stopped_by.startswith("error: LabError: box read missed")
         assert n_steps == summary["steps"] >= 1 and summary["duration_s"] < 600
         assert (out / "01_eta_maps_checks_temperatures.png").exists()
+        assert out.name.startswith("real_agent_fake_self_test_") and summary["label"] == "self_test"
+        assert summary["start"]["warnings"] == [] and abs(summary["start"]["box_C"] - SETTINGS["stand_in_box_C"]) <= tol
+        print(f"label run: folder {out.name}, start {summary['start']}")
+
+        asked, real_input = [], builtins.input
+        builtins.input = lambda prompt: asked.append(prompt) or "n"
+        try:
+            out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"), label="far",
+                                  expect_box_C=SETTINGS["stand_in_box_C"] + 1.0)
+        finally:
+            builtins.input = real_input
+        summary = json.loads((out / "summary.json").read_text())
+        print(f"declined run: stopped_by {stopped_by!r}, asked {asked}, warnings {summary['start']['warnings']}")
+        assert stopped_by == summary["stopped_by"] == "declined at start check" and len(asked) == 1
+        assert summary["steps"] == 0 and summary["maps"] == 0 and len(summary["start"]["warnings"]) == 1
+        assert out.name.startswith("real_agent_fake_far_")
     print("real_run.py self-test passed (fake devices, stand-in box, temporary folders)")
 
 
@@ -235,7 +324,15 @@ if __name__ == "__main__":
     parser.add_argument("--fake", action="store_true", help="fake SLM and camera, stand-in box and room (any machine)")
     parser.add_argument("--map_L_ratio", type=int, default=SETTINGS["map_L_ratio"], help="map patterns per input")
     parser.add_argument("--phase_scale", type=float, default=HARDWARE["slm_phase_scale"], help="SLM phase scale")
+    parser.add_argument("--label", type=label_arg, default=None, help="run name label (letters, digits, _)")
+    parser.add_argument("--expect_box_C", type=float, default=None, help="expected box temperature at the start (C)")
+    parser.add_argument("--expect_slm_C", type=float, default=None, help="expected SLM temperature at the start (C)")
+    parser.add_argument("--start_tolerance_C", type=float, default=SETTINGS["start_tolerance_C"],
+                        help="start check tolerance (C)")
+    parser.add_argument("--yes", action="store_true", help="no y/N question on a start check warning")
     args = parser.parse_args()
     _, stopped_by = run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"],
-                        map_L_ratio=args.map_L_ratio, phase_scale=args.phase_scale)
+                        map_L_ratio=args.map_L_ratio, phase_scale=args.phase_scale, label=args.label,
+                        expect_box_C=args.expect_box_C, expect_slm_C=args.expect_slm_C,
+                        start_tolerance_C=args.start_tolerance_C, yes=args.yes)
     sys.exit(1 if stopped_by.startswith("error") else 0)

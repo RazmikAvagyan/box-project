@@ -377,6 +377,9 @@ REAL_AGENT_RUN = {
     # The fake sample drifts in fake runs, so maps go stale as on the real setup [estimate: the real reference frames'
     # correlation 0.9 after ~150 s and 0.5 after ~450 s, 2026-11-27]
     "fake_drift_tau_s": 1500,
+    # C, start check: largest difference of the box / SLM reading from the --expect_box_C / --expect_slm_C value
+    # without a warning [estimate: a few times the BME280 noise, below the ~1 C differences between box states]
+    "start_tolerance_C": 0.3,
 }
 
 REAL_2DEC = {
