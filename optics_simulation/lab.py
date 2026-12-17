@@ -111,10 +111,12 @@ def measure(
     full_scale: float | None = None,
     phase_error: float = 0.0,
     flicker: float = 0.0,
+    background: float = 0.0,
+    phase_lut: np.ndarray | None = None,
 ) -> np.ndarray:
     """Simulate SLM, sample and camera: I = |E_in @ X|^2 plus optional imperfections.
 
-    Order: SLM phase error -> E_out -> intensity -> laser flicker -> camera noise
+    Order: SLM slow phase error (phase_lut) -> SLM fresh phase error -> E_out -> intensity -> laser flicker -> camera background -> camera noise
            -> clip at 0 -> bit depth / full_scale.
 
     Input: E_in, shape (L, N), complex.
@@ -122,8 +124,13 @@ def measure(
            rng: required if noise_level, phase_error or flicker > 0.
            phase_error: std (radians) of a fresh random phase error on every SLM
                square for every call, E_actual = E_in * exp(1j * delta).
+           phase_lut: (N, 256) slow phase error (radians) per SLM square and gray level: the same every time a
+               pattern is shown, different between patterns, so a map cannot absorb it. None = none.
            flicker: relative laser brightness change; each photo (row of I) is
                multiplied by its own factor max(0, 1 + flicker * g), g ~ N(0, 1).
+           background: light on every pixel that the SLM does not control (camera dark level, stray
+               light), in units of the mean speckle intensity N (E[|X|^2] = 1); it leaves every Pearson
+               correlation unchanged and lowers the enhancement eta. 0 = none.
            noise_level: Gaussian noise std = noise_level * mean(I).
            bit_depth: e.g. 8 or 12 to simulate an integer camera; None = ideal.
            full_scale: with bit_depth set, the fixed intensity that maps to
@@ -147,6 +154,10 @@ def measure(
             "pass rng=np.random.default_rng(seed)."
         )
 
+    if phase_lut is not None:
+        gray = phase_to_gray(np.angle(E_in)).astype(int)                  # (L, N)
+        E_in = E_in * np.exp(1j * phase_lut[np.arange(E_in.shape[1]), gray])
+
     if phase_error > 0:
         # The SLM never shows exactly the asked phase; the error is new every
         # time a pattern is shown, so GGS cannot learn it as part of X.
@@ -161,6 +172,9 @@ def measure(
         # The laser is a little brighter or dimmer for each photo (one row).
         factor = np.clip(1.0 + flicker * rng.standard_normal(I.shape[0]), 0.0, None)
         I = I * factor[:, np.newaxis]
+
+    if background > 0:
+        I = I + background * E_in.shape[1]
 
     if noise_level > 0:
         I = I + rng.normal(0.0, noise_level * I.mean(), size=I.shape)
@@ -226,18 +240,25 @@ class TemperatureSample:
     random walk per entry on a time grid (time_step_s, linear in between) with E[exp(i (phi(t1) - phi(t2)))] =
     exp(-|t1 - t2| / tau_s). A phase does not change the size of an entry, so the entry distribution stays the
     same, and corr(X(T1, t1), X(T2, t2)) ~ exp(-|T1 - T2| / T_c) * exp(-|t1 - t2| / tau_s).
+    Optional sudden jumps (with time drift only; jump_rate_per_s None = off, every number as before): in each
+    time_step_s step a jump happens with probability jump_rate_per_s * time_step_s and adds normal(0, jump_rad) to
+    every phase, so the field correlation across a jump falls by exp(-jump_rad^2 / 2) (intensity: exp(-jump_rad^2)).
     """
 
     def __init__(self, X0: np.ndarray, T_ref: float, T_c: float, step: float, seed: int,
-                 tau_s: float | None = None, time_step_s: float = 10.0):
+                 tau_s: float | None = None, time_step_s: float = 10.0, jump_rate_per_s: float | None = None,
+                 jump_rad: float = 0.0):
         """X0 (N, M): the sample at T_ref (C) and t = 0; T_c: correlation temperature (C); step: grid step (C);
-        tau_s: time drift constant in s (None = no time drift); time_step_s: grid of the phase random walk (s)."""
+        tau_s: time drift constant in s (None = no time drift); time_step_s: grid of the phase random walk (s);
+        jump_rate_per_s: sudden jumps per s (None = none); jump_rad: phase std of one jump (rad)."""
         self.T_ref, self.step, self.seed = T_ref, step, seed
         self.rho = np.exp(-step / T_c)
         self.grid = {0: X0.copy()}
         self.k_min = self.k_max = 0
         self.tau_s, self.time_step_s = tau_s, time_step_s
         self.phases = [np.zeros(X0.shape)]          # phi at t = 0, time_step_s, 2 time_step_s, ...
+        self.jump_rate_per_s, self.jump_rad = jump_rate_per_s, jump_rad
+        self.jump_times_s = []                      # time grid points (s) where a jump ends
 
     def _extend(self, k: int) -> None:
         """Build the chain out to grid index k."""
@@ -279,7 +300,13 @@ class TemperatureSample:
         while len(self.phases) <= j + 1:
             n = len(self.phases)
             rng = np.random.default_rng([self.seed, 2, n])
-            self.phases.append(self.phases[-1] + sd * rng.standard_normal(self.phases[0].shape))
+            step = sd * rng.standard_normal(self.phases[0].shape)
+            if self.jump_rate_per_s is not None:
+                jump_rng = np.random.default_rng([self.seed, 3, n])       # own stream: the walk stays the same
+                if jump_rng.random() < self.jump_rate_per_s * self.time_step_s:
+                    step = step + self.jump_rad * jump_rng.standard_normal(step.shape)
+                    self.jump_times_s.append(n * self.time_step_s)
+            self.phases.append(self.phases[-1] + step)
         w = x - j
         return (1 - w) * self.phases[j] + w * self.phases[j + 1]
 
@@ -315,11 +342,14 @@ class FakeLab:
         full_scale: float | None = None,
         phase_error: float = 0.0,
         flicker: float = 0.0,
+        background: float = 0.0,
+        phase_error_slow: float = 0.0,
     ):
         """Create the lab: rng = default_rng(seed), X_true of shape (N, M).
 
-        noise_level, bit_depth, full_scale, phase_error and flicker are passed
-        to measure() on every call.
+        noise_level, bit_depth, full_scale, phase_error, flicker and background are passed
+        to measure() on every call. phase_error_slow > 0: a fixed phase_lut (N, 256) of std phase_error_slow
+        (its own generator (seed, 7), so the other random numbers stay the same).
         """
         self.N = N
         self.M = M
@@ -329,8 +359,11 @@ class FakeLab:
         self.full_scale = full_scale
         self.phase_error = phase_error
         self.flicker = flicker
+        self.background = background
         self.rng = np.random.default_rng(seed)
         self.X_true = make_transmission_matrix(N, M, self.rng)
+        self.phase_lut = (phase_error_slow * np.random.default_rng([seed, 7]).standard_normal((N, 256))
+                          if phase_error_slow > 0 else None)
 
     def patterns(self, L: int, quantize: bool = True) -> np.ndarray:
         """Random SLM patterns E_in, shape (L, N), complex128."""
@@ -347,6 +380,8 @@ class FakeLab:
             full_scale=self.full_scale,
             phase_error=self.phase_error,
             flicker=self.flicker,
+            background=self.background,
+            phase_lut=self.phase_lut,
         )
 
     def drift(self, a: float) -> None:
@@ -478,11 +513,36 @@ if __name__ == "__main__":
     assert np.array_equal(again.at(20.4, 777.0), drifting.at(20.4, 777.0))
     print("time drift: None changes nothing; corr ~ exp(-dt/tau); same seed, same result: OK")
 
+    # Sudden jumps: off (None) gives the same walk; each jump lowers the field correlation by exp(-jump_rad^2 / 2).
+    jumpy = TemperatureSample(X0, T_ref, T_c, OPTICS["T_step_C"], seed=9, tau_s=tau,
+                              time_step_s=OPTICS["time_drift_step_s"], jump_rate_per_s=1 / 600, jump_rad=0.5)
+    no_jump = TemperatureSample(X0, T_ref, T_c, OPTICS["T_step_C"], seed=9, tau_s=tau,
+                                time_step_s=OPTICS["time_drift_step_s"], jump_rate_per_s=0.0, jump_rad=0.5)
+    assert np.array_equal(no_jump.at(20.4, 3600.0), drifting.at(20.4, 3600.0)), "jumps off changes the walk"
+    jumpy.at(20.4, 7200.0)
+    t_j = jumpy.jump_times_s[0]
+    step_s = OPTICS["time_drift_step_s"]
+    across = float(column_correlation(jumpy.at(20.4, t_j - step_s), jumpy.at(20.4, t_j)).mean())
+    plain = float(column_correlation(drifting.at(20.4, t_j - step_s), drifting.at(20.4, t_j)).mean())
+    print(f"jumps: {len(jumpy.jump_times_s)} in 2 h at rate 1 / 600 s; field corr across one jump {across:.3f} "
+          f"(theory {plain * np.exp(-0.5 ** 2 / 2):.3f}, without the jump {plain:.3f})")
+    assert 4 <= len(jumpy.jump_times_s) <= 24 and abs(across - plain * np.exp(-0.125)) < 0.03
+
     # Imperfections are random but still reproducible with the same seed.
     imperfect = [FakeLab(N=N, M=M, seed=0, phase_error=0.3, flicker=0.05) for _ in range(2)]
     I_imp = [f.measure(f.patterns(L)) for f in imperfect]
     assert np.array_equal(I_imp[0], I_imp[1]), "imperfect lab is not reproducible"
     print("phase_error + flicker, same seed -> identical I: OK")
+
+    # Slow phase error: the same pattern twice gives the same photo, but the speckle differs from the ideal one.
+    slow = FakeLab(N=N, M=M, seed=0, phase_error_slow=0.2)
+    E_slow = slow.patterns(L)
+    I_s1, I_s2 = slow.measure(E_slow), slow.measure(E_slow)
+    r_ideal = np.corrcoef(I_s1.ravel(), measure(E_slow, slow.X_true).ravel())[0, 1]
+    print(f"phase_error_slow 0.2: same pattern twice identical: {np.array_equal(I_s1, I_s2)}; Pearson to the ideal "
+          f"photo {r_ideal:.4f} (fresh phase_error 0.2 gives about the same)")
+    assert np.array_equal(I_s1, I_s2) and 0.85 < r_ideal < 0.99
+    assert FakeLab(N=N, M=M, seed=0).phase_lut is None and np.array_equal(FakeLab(N=N, M=M, seed=0).X_true, slow.X_true)
 
     # Phase error is fresh for every call: the same pattern gives a slightly
     # different photo each time, but the speckle is still mostly the same.

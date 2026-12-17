@@ -430,6 +430,108 @@ DRIFT_RUN = {
     "plot_dpi": 200,               # thesis size [estimate]
 }
 
+REAL_DRIFT = {
+    # analysis/real_drift_fit.py: the real stability runs (one fixed SLM image every 10 s, Pearson correlation of the raw
+    # pixels to the first frame) fitted with exp(-t / tau_I), and the same measurement in the simulation. The camera sees
+    # INTENSITY: for developed speckle corr_I ~ |corr_field|^2, so tau_I ~ tau_field / 2 (checked by simulation there).
+    "data_dir": "results/from_lab_2026-12-02/real_box/stability",
+    "runs": {"27 Nov 11:57 first run": "2026-11-27_11-57-40.npz", "27 Nov 12:19 box closed": "2026-11-27_12-19-19_box.npz",
+             "27 Nov 12:32 box open": "2026-11-27_12-32-38_box.npz", "2 Dec 14:08 60 min": "2026-12-02_14-08-57.npz"},
+    "out_dir": "results/analysis/real_drift",
+    "plot_dir": "results/analysis/real_drift/old_cold_start",   # correlation_real_vs_sim.png (cold start; numbers.json stays in out_dir)
+    "at_min": [5.0, 10.0],         # min, correlation reported at these times
+    "level": 0.5,                  # time to fall below this correlation
+    "smooth_frames": 5,            # frames, centred moving average for the noise residual (50 s) [estimate]
+    "drop_factor": 3.0,            # a sudden drop: a frame-to-frame fall > this x the median |step| [source: task]
+    "noise_window_min": 10.0,      # min, noise numbers over this start of each run (all runs have it) [estimate]
+    # Simulation: MAIN lab (N, M, noise settings) at the fixed temperature OPTICS T_ref_C, one fixed pattern every dt_s
+    "sim_dt_s": 10,                # s, as the real runs [source: DRIFT_RUN interval_s]
+    "sim_duration_min": 60.0,      # min, as the long real run of 2026-12-02
+    "sim_seeds": list(range(10)),  # seed k: FakeLab MAIN seed + k, sample y_seed + k, pattern test_seed + k
+    "sim_tau_field_min": 10.0,     # min, field tau of the ratio check in the self-test [estimate]
+    "match_rel_tol": 1e-3,         # bisection on log tau_field stops at this relative width [estimate]
+    "plot_zoom_min": 12.0,         # min, right panel of the figure [source: task]
+    "plot_dpi": 200,               # thesis size [estimate]
+    # Found numbers (a record; the script computes them again and does not read them). OPTICS time_drift_tau_min stays None.
+    "tau_I_pooled_min": 6.39,      # min, intensity decay, pooled fit of all four runs [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+    "tau_I_run_range_min": (4.86, 10.91),   # min, single-run fits (2 Dec 60 min run .. 27 Nov box closed) [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+    "tau_field_match_min": 14.86,  # min, field tau whose simulated intensity tau_I (MAIN lab noise, M = 64) is 6.39 min; ratio 2.33 with that noise, 1.92 without [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+    "residual_std": 0.0044,        # correlation residual to the 5-frame moving average, first 10 min, quiet runs 0.0041 .. 0.0044; box open 0.055 [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+    "first_step_corr_range": (0.958, 0.990),   # correlation of the frame 10 s after the reference, quiet runs; box open 0.781 (the MAIN lab noise gives 0.78) [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+    "drops_10min": {"27 Nov 11:57": 1, "27 Nov 12:19 box closed": 0, "27 Nov 12:32 box open": 3, "2 Dec 14:08": 0},
+                                   # sudden drops (> 3 x median |step|) in the first 10 min; sizes 0.047 and 0.148 .. 0.179 (box open) [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
+}
+
+REAL_WARM = {
+    # The warmed-up SLM state (SLM about 28-29 C, laser on, box closed); the cold start is not modelled.
+    # analysis/real_warm.py: the drift estimated from the real runs (read only).
+    "data_dir": "results/from_lab_2026-12-02",
+    "agent_runs": {"rules 7 Dec 13:52": "real_agent_rules_2026-12-07_13-52",
+                   "AI (Gemini) 2 Dec 14:12": "real_box/agent_runs/real_agent_gemini_2026-12-02_14-12",
+                   "rules 2 Dec 14:45": "real_box/agent_runs/real_agent_rules_2026-12-02_14-45"},
+    "skip_maps": {"rules 2 Dec 14:45": [0]},   # map indices left out: the first map of 14:45 [source: task]
+    "min_photos": 4,               # a map needs this many photos for its decay fit [estimate]
+    "jump_factor": 3.0,            # a jump: a step larger than this x the median |step| [source: REAL_DRIFT drop_factor]
+    "drift_npz": "real_box/stability/2026-12-02_14-08-57.npz",
+    "drift_windows_min": [40.0, 45.0],   # min, start of the windows to the end of the 60 min run (last 20 and 15 min) [source: task]
+    "max_lag_min": 10.0,           # min, lags fitted in the drift windows [estimate: half the 20 min window]
+    "out_dir": "results/analysis/real_drift",
+    # Found (analysis/real_warm.py, agent runs 2026-12-02 and 2026-12-07, 12 maps):
+    "eta_T_pooled_min": 30.9,      # min, eta / eta_peak = exp(-t / T), one T for all maps (± 0.7 formal; the 27 min map of 2 Dec 14:45 weighs most) [source: real_warm.py]
+    "eta_T_per_map_min": (29.3, 34.5, 42.8),   # min, per-map T quartile 25 %, median, 75 % (single maps 11.8 .. 92.7) [source: real_warm.py]
+    "eta_jumps_per_min": 0.062,    # sudden eta drops (> 3 x median residual step): 5 in 80 min [source: real_warm.py]
+    "eta_jump_size": 0.059,        # median drop share (0.049 .. 0.075); the warm drift frames show none (frame-to-frame corr >= 0.993) [source: real_warm.py]
+    "drift_tail_tau_I_min": (10.8, 11.5),   # min, 60 min drift run, last 20 / 15 min (SLM 0.04 C/min, twice the agent runs' rate) [source: real_warm.py]
+    # Field constant (eta ~ |field corr|^2, so 2 / tau_field = 1 / T - jumps x jump_rad^2):
+    "tau_field_best_min": 79.5,    # min, from the per-map median T [source: real_warm.py]
+    "tau_field_range_min": (66.0, 102.2),   # min, from the per-map T quartiles; the pooled T gives 69.9; the drift run tail
+                                   # gives 2 tau_I = 21.6 .. 22.9 (faster SLM warming, whole-frame correlation) [source: real_warm.py]
+    "jump_rad": 0.247,             # rad, phase std of one jump: exp(-jump_rad^2) = 1 - eta_jump_size [source: real_warm.py]
+    "lab_map_s": 9.3,              # s, lab time of one real measure_map (least squares over the 3 runs' summary.json) [source: real_warm.py]
+    "lab_check_s": 1.34,           # s, lab time of one real check_map [source: real_warm.py]
+    "verify_check_median": 0.941,  # the first check after a re-map, median of 11 [source: real_warm.py]
+    "eta_peak_median": 43.1,       # fitted eta at the map time, median of the re-maps [source: real_warm.py]
+    # The "warm" simulation (agents.core.lab_api.warm_lab; used only when asked for, defaults unchanged):
+    "draw_seed": 77,               # each run draws its own tau_field, log-uniform in tau_field_range_min, rng (draw_seed, seed)
+    "box_open_factor": 6.20 / 10.91,   # "warm, box open": tau_field x this [source: REAL_DRIFT 27 Nov tau_I box open / closed]
+    "sim": {"measure_map_s": 9, "check_map_s": 1,   # s, whole seconds (lab_api advances whole s) [source: lab_map_s, lab_check_s]
+            # The sample does not follow the box temperature: the measured tau already holds every cause of the warm
+            # drift (SLM heat, box air, time); with T_c 1.6 C the simulated PID swings would decorrelate it again
+            "T_c": float("inf"),
+            # Camera background (dark level + stray light, x mean speckle intensity): lowers eta, no Pearson change
+            # [source: first calibration grid (one fresh phase error 0.15 rad): check 0.942, eta 41.4 vs real 0.941, 43.1]
+            "background": 0.2,
+            # SLM phase error split: slow (fixed per square and gray level, rad), fresh per photo (rad), laser flicker
+            # per photo. Grid best: fresh map check 0.937, eta 41.2, eta photo noise 1.9 %, 10 s reference corr 0.990
+            # (12 seeds; real 0.941, 43.1, 2.0 %, 0.996); fresh 0.03 would give 0.996; noise_level 0.04 unchanged
+            # [source: experiments.warm_check calibrate]
+            "phase_error_slow": 0.16, "phase_error": 0.06, "flicker": 0.02},
+    # experiments/warm_check.py: camera calibration grid (one fresh map per seed, no drift; targets verify_check_median
+    # and eta_peak_median) and the check runs (the Map agent as in REAL_AGENT_RUN, rules brain, on warm_lab)
+    "calib_phase_error_slow": [0.10, 0.13, 0.16],   # rad, slow SLM phase error [estimate: around the 0.94 check]
+    "calib_phase_error": [0.03, 0.06],   # rad, fresh SLM phase error per photo [estimate: around a 10 s corr of 0.99]
+    "calib_flicker": [0.01, 0.02], # laser brightness change per photo [estimate: around 2 % eta noise]
+    "calib_focus_photos": 8,       # focus photos per point for eta and its noise [estimate]
+    "calib_targets": {"noise_pct": 2.0,   # %, real eta photo noise [source: warm_check, real 7 Dec rules run]
+                      "ref": 0.99},       # 10 s reference correlation [source: task; real warm part 0.996]
+    "calib_scales": {"noise_pct": 0.5, "ref": 0.003},   # error units of the two targets [estimate]
+    "calib_seeds": list(range(12)),
+    "check_seeds": list(range(10)),
+    "check_duration_s": 1800,      # s, 30 min, as the real runs [source: task]
+    "long_duration_s": 10800,      # s, the one long warm run (3 h) [source: task]
+    "long_seed": 0,
+    "plot_single_seeds": [0, 1, 2],   # eta_30min plot: these seeds drawn singly [estimate]
+    "compare_s": 1800,             # s, the real runs are 30 min: compared over the first 30 min [source: REAL_AGENT_RUN duration_s]
+    "eta_good": 35.0,              # share of photos with eta at least this [source: REAL_7DEC eta_good]
+    "real_run": "rules 7 Dec 13:52",   # the real run compared against (a key of agent_runs)
+    "age_bin_s": 30,               # s, overlay plot: simulated eta / eta_peak binned by time since the map [source: REAL_AGENT_RUN step_s]
+    "workers": 8,                  # processes [estimate]
+    # experiments/warm_check.py correlation: the reference-frame test (one fixed pattern, Pearson to the first photo) on warm_lab
+    "ref_seeds": list(range(10)),  # [source: REAL_DRIFT sim_seeds]
+    "ref_duration_s": 3600,        # s, as the 60 min drift run of 2026-12-02 [source: REAL_DRIFT sim_duration_min]
+    "ref_dt_s": 10,                # s, one photo this often [source: DRIFT_RUN interval_s]
+}
+
 LAB_LIMITS = {
     "target_min_C": 15.0,          # C, lowest box target anyone may set (agents.core.safe_lab) [estimate]
     "target_max_C": 30.0,          # C, highest box target anyone may set [estimate]

@@ -979,17 +979,152 @@ def plot_map_lifetime(maps: dict[str, dict], levels: list[float], path: str | Pa
 
 
 def plot_drift_vs_temperature(run: dict[str, np.ndarray], path: str | Path, title: str, dpi: int = 150) -> Path:
-    """Drift run (dict of (n,) arrays t_s, corr, slm_C): correlation to the first frame against the SLM temperature,
-    coloured by the time in min."""
+    """Drift run (dict of (n,) arrays t_s, corr, slm_C, box_C): correlation to the first frame against the SLM and the
+    box air temperature on one temperature axis (circles SLM, squares box; NaN box rows skipped), coloured by the time
+    in min."""
     fig, ax = plt.subplots(figsize=FIGSIZE, layout="constrained")
     fig.suptitle(title)
-    ax.plot(run["slm_C"], run["corr"], color="grey", linewidth=0.8)
-    points = ax.scatter(run["slm_C"], run["corr"], c=run["t_s"] / 60.0, cmap="viridis", s=14, zorder=3)
+    t_min = run["t_s"] / 60.0
+    for key, marker, color, name in [("slm_C", "o", "C3", "SLM"), ("box_C", "s", "C0", "box air (sensor)")]:
+        ok = np.isfinite(run[key])
+        ax.plot(run[key][ok], run["corr"][ok], color=color, linewidth=1.0)
+        ax.plot([], [], color=color, linewidth=1.0, marker=marker, markersize=5, markerfacecolor="grey",
+                markeredgecolor="grey", label=name)
+        points = ax.scatter(run[key][ok], run["corr"][ok], c=t_min[ok], cmap="viridis", marker=marker, s=14, zorder=3,
+                            vmin=t_min.min(), vmax=t_min.max())
     fig.colorbar(points, ax=ax, label="time since the start of the run (min)")
     ax.axhline(0.0, color="grey", linewidth=1.0)
-    ax.set_xlabel("SLM temperature (°C)")
+    ax.set_xlabel("temperature (°C)")
     ax.set_ylabel("correlation to the first frame")
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.01), ncols=2, fontsize=10)
     ax.grid(alpha=GRID_ALPHA)
+    return _save(fig, path, dpi)
+
+
+def plot_drift_real_vs_sim(real: dict[str, tuple[np.ndarray, np.ndarray]], tau_I_s: float, t_sim_s: np.ndarray,
+                           corr_sim: np.ndarray, corr_clean: np.ndarray, zoom_min: float, path: str | Path, title: str,
+                           dpi: int = 150) -> Path:
+    """Correlation to the first frame: real runs (label -> (t_s, corr), each (n,)), the pooled fit exp(-t / tau_I_s),
+    and the simulation (t_sim_s (k,), corr_sim and corr_clean (n_seeds, k), with and without the lab noise): seed mean
+    with the band of all seeds (min to max), noise-free mean dotted. Left the whole run, right the first zoom_min min."""
+    fig, axes = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 1.3, FIGSIZE[1]), sharey=True, layout="constrained")
+    fig.suptitle(title)
+    t_sim = t_sim_s / 60.0
+    t_end = max(t_sim[-1], *(t[-1] / 60.0 for t, _ in real.values()))
+    t_fit = np.linspace(0.0, t_end, 600)
+    for ax, x_max in zip(axes, [t_end, zoom_min]):
+        for (label, (t, corr)), color in zip(real.items(), ["C0", "C1", "C2", "C4", "C5", "C6"]):
+            ax.plot(t / 60.0, corr, color=color, linewidth=1.0, marker=".", markersize=3, label=f"real: {label}")
+        ax.fill_between(t_sim, corr_sim.min(axis=0), corr_sim.max(axis=0), color="C3", alpha=0.2,
+                        label=f"simulated, lab noise: {len(corr_sim)} seeds (min to max)")
+        ax.plot(t_sim, corr_sim.mean(axis=0), color="C3", linewidth=2.0, label="simulated, lab noise: seed mean")
+        ax.plot(t_sim, corr_clean.mean(axis=0), color="C3", linewidth=1.5, linestyle=":",
+                label="simulated, no lab noise: seed mean")
+        ax.plot(t_fit, np.exp(-60.0 * t_fit / tau_I_s), color="black", linewidth=1.5, linestyle="--",
+                label=f"pooled real fit exp(-t / {tau_I_s / 60.0:.1f} min)")
+        ax.axhline(0.0, color="grey", linewidth=1.0)
+        ax.set_xlim(0.0, x_max)
+        ax.set_xlabel("time since the first frame (min)")
+        ax.grid(alpha=GRID_ALPHA)
+    axes[0].set_ylabel("correlation to the first frame")
+    axes[1].set_title(f"first {zoom_min:g} min", fontsize=11)
+    axes[0].set_title("whole run", fontsize=11)
+    axes[1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=9)
+    return _save(fig, path, dpi)
+
+
+def plot_warm_real_vs_sim(real_maps: dict[str, list[tuple[np.ndarray, np.ndarray]]], T_s: float, sim: dict[str, np.ndarray],
+                          real_run: tuple[np.ndarray, np.ndarray, np.ndarray], sim_run: tuple[np.ndarray, np.ndarray, np.ndarray],
+                          eta_good: float, path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Left: eta / eta_peak against the time since the map; real maps (label -> list of (age_s, rel), each (n,)), one
+    colour per run, the pooled real fit exp(-t / T_s) dashed, the simulation (sim: age_s, median, p10, p90 (k,)) as its
+    median with the 10-90 % band. Right: eta against time of one real and one simulated run ((t_s, eta, map times),
+    maps as dotted lines in the run's colour) with a grey line at eta_good. Time in min."""
+    fig, (ax_r, ax_t) = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 1.3, FIGSIZE[1]), layout="constrained")
+    fig.suptitle(title)
+    colors = ["C0", "C1", "C2", "C4", "C5"]
+    age_max = max(max(a.max() for a, _ in maps) for maps in real_maps.values()) / 60.0
+    ax_r.fill_between(sim["age_s"] / 60.0, sim["p10"], sim["p90"], color="C3", alpha=0.2, label="simulated: 10-90 % of maps")
+    ax_r.plot(sim["age_s"] / 60.0, sim["median"], color="C3", linewidth=2.0, label="simulated: median")
+    for (label, maps), color in zip(real_maps.items(), colors):
+        for k, (age, rel) in enumerate(maps):
+            ax_r.plot(age / 60.0, rel, color=color, linewidth=0.8, marker=".", markersize=4,
+                      label=f"real: {label}" if k == 0 else None)
+    t_fit = np.linspace(0.0, max(age_max, sim["age_s"].max() / 60.0), 300)
+    ax_r.plot(t_fit, np.exp(-60.0 * t_fit / T_s), color="black", linewidth=1.5, linestyle="--",
+              label=f"real pooled fit exp(-t / {T_s / 60.0:.1f} min)")
+    ax_r.set_xlabel("time since the map (min)")
+    ax_r.set_ylabel("η / η at the map time (fit)")
+    ax_r.set_title("η decay after each map", fontsize=11)
+    for (t, eta, maps), color, name in [(real_run, "C0", "real 7 Dec rules run"), (sim_run, "C3", "simulated run")]:
+        ax_t.plot(t / 60.0, eta, color=color, linewidth=1.2, marker=".", markersize=4, label=f"{name}: η")
+        for k, t_map in enumerate(maps / 60.0):
+            ax_t.axvline(t_map, color=color, linewidth=0.8, linestyle=":", label=f"{name}: re-maps" if k == 0 else None)
+    ax_t.axhline(eta_good, color="grey", linewidth=1.0, label=f"η = {eta_good:g}")
+    ax_t.set_xlabel("time since the start of the run (min)")
+    ax_t.set_ylabel("focus η")
+    ax_t.set_title("η over a run", fontsize=11)
+    for ax in (ax_r, ax_t):
+        ax.grid(alpha=GRID_ALPHA)
+        ax.legend(loc="upper left", bbox_to_anchor=(0.0, -0.15), fontsize=9)
+    return _save(fig, path, dpi)
+
+
+def plot_drift_warm_real_vs_sim(real: tuple[np.ndarray, np.ndarray], warm_from_s: float,
+                                warm_lag: tuple[np.ndarray, np.ndarray], sim: dict[str, tuple[np.ndarray, np.ndarray]],
+                                zoom_min: float, path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Correlation to the reference frame: the real run (t_s, corr (n,)) with its warm part (from warm_from_s, shaded),
+    the real warm part's correlation by lag (lags_s, corr (k,), all frame pairs of that part), and each simulated
+    variant (label -> t_s (m,), corr (n_seeds, m)) as its seed mean with the band of all seeds (min to max).
+    Left the whole run, right the first zoom_min min; the x axis is the time since the reference frame."""
+    fig, axes = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 1.3, FIGSIZE[1]), sharey=True, layout="constrained")
+    fig.suptitle(title)
+    t_end = max(real[0][-1], *(t[-1] for t, _ in sim.values())) / 60.0
+    for ax, x_max in zip(axes, [t_end, zoom_min]):
+        for (label, (t, corr)), color in zip(sim.items(), ["C3", "C1"]):
+            ax.fill_between(t / 60.0, corr.min(axis=0), corr.max(axis=0), color=color, alpha=0.2,
+                            label=f"simulated {label}: {len(corr)} seeds (min to max)")
+            ax.plot(t / 60.0, corr.mean(axis=0), color=color, linewidth=2.0, label=f"simulated {label}: seed mean")
+        ax.plot(real[0] / 60.0, real[1], color="C0", linewidth=1.0, marker=".", markersize=3,
+                label="real 2 Dec 14:08: to the first frame")
+        ax.plot(warm_lag[0] / 60.0, warm_lag[1], color="C2", linewidth=2.0, marker="o", markersize=3,
+                label=f"real warm part (from {warm_from_s / 60:.0f} min): by lag")
+        ax.axvspan(warm_from_s / 60.0, real[0][-1] / 60.0, color="grey", alpha=0.15,
+                   label=f"real warm part ({warm_from_s / 60:.0f} min to the end)")
+        ax.axhline(0.0, color="grey", linewidth=1.0)
+        ax.set_xlim(0.0, x_max)
+        ax.set_xlabel("time since the reference frame (min)")
+        ax.grid(alpha=GRID_ALPHA)
+    axes[0].set_ylabel("correlation to the reference frame")
+    axes[0].set_title("whole run", fontsize=11)
+    axes[1].set_title(f"first {zoom_min:g} min", fontsize=11)
+    axes[1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=9)
+    return _save(fig, path, dpi)
+
+
+def plot_eta_runs(real: tuple[np.ndarray, np.ndarray, np.ndarray], panels: dict[str, dict], eta_good: float,
+                  path: str | Path, title: str, dpi: int = 150) -> Path:
+    """eta against time, one panel per simulated variant (label -> dict: t_s, median, p10, p90 (n,) and singles: list
+    of (seed, t_s, eta, map times)), each with the real run (t_s, eta, map times) in blue; re-maps as dotted lines in
+    the run's colour, a grey line at eta_good. Time in min."""
+    fig, axes = plt.subplots(1, len(panels), figsize=(FIGSIZE[0] * 1.3, FIGSIZE[1]), sharey=True, layout="constrained")
+    fig.suptitle(title)
+    for ax, (label, p) in zip(np.atleast_1d(axes), panels.items()):
+        ax.fill_between(p["t_s"] / 60.0, p["p10"], p["p90"], color="C3", alpha=0.2, label="simulated: 10-90 % of seeds")
+        ax.plot(p["t_s"] / 60.0, p["median"], color="C3", linewidth=2.0, label="simulated: median")
+        for (seed, t, eta, maps), color in zip(p["singles"], ["C1", "C2", "C4"]):
+            ax.plot(t / 60.0, eta, color=color, linewidth=0.9, label=f"simulated seed {seed}")
+            for t_map in maps / 60.0:
+                ax.axvline(t_map, color=color, linewidth=0.7, linestyle=":")
+        ax.plot(real[0] / 60.0, real[1], color="C0", linewidth=1.8, marker=".", markersize=5, label="real 7 Dec rules run")
+        for k, t_map in enumerate(real[2] / 60.0):
+            ax.axvline(t_map, color="C0", linewidth=1.2, linestyle=":", label="re-maps (dotted, run colour)" if k == 0 else None)
+        ax.axhline(eta_good, color="grey", linewidth=1.0, label=f"η = {eta_good:g}")
+        ax.set_title(label, fontsize=11)
+        ax.set_xlabel("time since the start of the run (min)")
+        ax.grid(alpha=GRID_ALPHA)
+    np.atleast_1d(axes)[0].set_ylabel("focus η")
+    np.atleast_1d(axes)[-1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=9)
     return _save(fig, path, dpi)
 
 
@@ -1140,9 +1275,28 @@ if __name__ == "__main__":
                                      "t_0.9": np.array([3.0, np.nan]), "t_0.9_bound": np.array([5.0, 10.0]),
                                      "t_0.8": np.array([np.nan, np.nan]), "t_0.8_bound": np.array([5.0, 10.0])}},
                               [0.9, 0.8], out / "map_lifetime.png", "Map lifetime"),
-            plot_drift_vs_temperature({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, 0, 5), "slm_C": np.linspace(24, 25, 5)},
+            plot_drift_vs_temperature({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, 0, 5), "slm_C": np.linspace(24, 25, 5),
+                                       "box_C": np.array([21.5, np.nan, 21.6, 21.7, 21.8])},
                                       out / "drift_vs_slm.png", "Drift vs SLM"),
             plot_lagged_correlation(np.arange(-2.0, 3.0) * 60, {"SLM": np.linspace(-0.5, 0.2, 5)}, out / "lags.png", "Lags"),
+            plot_drift_real_vs_sim({"run": (np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 3))}, 180.0,
+                                   np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 3) + np.array([[0.0], [0.05]]),
+                                   np.exp(-np.arange(5.0) / 3)[None, :], 2.0, out / "drift_real_vs_sim.png", "Real vs sim"),
+            plot_warm_real_vs_sim({"run": [(np.arange(1.0, 5.0) * 30, np.exp(-np.arange(1.0, 5.0) / 60))]}, 1800.0,
+                                  {"age_s": np.arange(1.0, 5.0) * 30, "median": np.linspace(1, 0.9, 4),
+                                   "p10": np.linspace(0.95, 0.8, 4), "p90": np.ones(4)},
+                                  (np.arange(5.0) * 30, np.linspace(40, 35, 5), np.array([60.0])),
+                                  (np.arange(5.0) * 30, np.linspace(41, 34, 5), np.array([90.0])), 35.0,
+                                  out / "warm_real_vs_sim.png", "Warm real vs sim"),
+            plot_drift_warm_real_vs_sim((np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 3)), 180.0,
+                                        (np.arange(3.0) * 60, np.exp(-np.arange(3.0) / 5)),
+                                        {"closed": (np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 8)[None, :] + np.array([[0.0], [0.02]]))},
+                                        2.0, out / "drift_warm_real_vs_sim.png", "Warm drift real vs sim"),
+            plot_eta_runs((np.arange(5.0) * 30, np.linspace(40, 35, 5), np.array([60.0])),
+                          {"closed": {"t_s": np.arange(5.0) * 30, "median": np.linspace(41, 36, 5),
+                                      "p10": np.linspace(38, 33, 5), "p90": np.linspace(44, 39, 5),
+                                      "singles": [(0, np.arange(5.0) * 30, np.linspace(42, 35, 5), np.array([90.0]))]}},
+                          35.0, out / "eta_runs.png", "Eta runs"),
             plot_drift_run({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, -0.1, 5), "slm_C": np.linspace(24, 25, 5),
                             "box_C": np.full(5, 21.5), "room_C": np.array([20.5, np.nan, 20.5, 20.6, 20.6])},
                            {0.5: 2.0, 0.1: None}, out / "drift_run.png", "Drift run"),

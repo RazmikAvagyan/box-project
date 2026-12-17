@@ -1,0 +1,35 @@
+{
+  "seed": 0,
+  "tau_field_min": 93.0674792713295,
+  "jumps": 9,
+  "whole": {
+    "maps": 34,
+    "mean_eta": 46.35089425874874,
+    "eta_after_remap": 49.03211084044616,
+    "eta_before_remap": 43.45198031130966,
+    "share_good_pct": 100.0,
+    "median_check": 0.8948191091866906,
+    "T_pooled_min": 46.103133790363536,
+    "eta_noise_pct": 2.3009019680154763
+  },
+  "hours": [
+    {
+      "hour": 1,
+      "maps": 11,
+      "mean_eta": 46.167456141002326,
+      "share_good_pct": 100.0
+    },
+    {
+      "hour": 2,
+      "maps": 11,
+      "mean_eta": 46.54138515333136,
+      "share_good_pct": 100.0
+    },
+    {
+      "hour": 3,
+      "maps": 12,
+      "mean_eta": 46.34384148191251,
+      "share_good_pct": 100.0
+    }
+  ]
+}

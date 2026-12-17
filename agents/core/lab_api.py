@@ -29,7 +29,7 @@ import numpy as np
 
 from agents.core.safe_lab import duty_outside, pid_outside
 from box_simulation import thermostat
-from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, STATE
+from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, REAL_WARM, STATE
 from optics_simulation import ggs, lab, metrics
 
 SETTINGS = {**DRIFT_TEST, **LAB_API}   # same lab, camera, GGS, box and sample settings as drift_test
@@ -113,26 +113,34 @@ class SimLab(Lab):
     """The simulated lab behind the Lab interface; every call adds one line to the log."""
 
     def __init__(self, seed: int = 0, state=None, run_name: str = "run", box_settings: dict | None = None,
-                 lab_settings: dict | None = None):
+                 lab_settings: dict | None = None, sim_settings: dict | None = None, sample_at_start: bool = False):
         """Build the lab and the box; seed shifts every seed in SETTINGS (seed=0 gives the drift_test seeds).
 
         state: optional LabState; then a run named run_name is started and every action is recorded.
         box_settings: optional THERMOSTAT overrides for this lab only (e.g. other PID gains).
-        lab_settings: optional OPTICS overrides for this lab only (e.g. time_drift_tau_min).
+        lab_settings: optional OPTICS overrides for this lab only (e.g. time_drift_tau_min; time_drift_jump_per_min
+        and time_drift_jump_rad add sudden jumps, see lab.TemperatureSample).
+        sim_settings: optional SETTINGS overrides for this lab only (e.g. camera noise, measure_map_s).
+        sample_at_start: True sets the sample to its state at clock 0 when the clock restarts after the warm-up. False
+        (the old behaviour, kept so the existing time-drift results stay the same) leaves the sample of the end of the
+        warm-up (warmup_s of time drift later) until the first second passes, so a map at clock 0 sees it.
         """
         super().__init__()
-        s = self.s = SETTINGS
+        s = self.s = {**SETTINGS, **(sim_settings or {})}
         self.n_points = s["M"]
         self.fake = lab.FakeLab(
             N=s["N"], M=s["M"], seed=s["seed"] + seed,
             noise_level=s["noise_level"], bit_depth=s["bit_depth"], full_scale=s["full_scale"],
-            phase_error=s["phase_error"], flicker=s["flicker"],
+            phase_error=s["phase_error"], flicker=s["flicker"], background=s.get("background", 0.0),
+            phase_error_slow=s.get("phase_error_slow", 0.0),
         )
         self.X0 = self.fake.X_true.copy()                 # the sample at T_ref_C
         optics = {**OPTICS, **(lab_settings or {})}
-        tau_min = optics["time_drift_tau_min"]
+        tau_min = self.drift_tau_min = optics["time_drift_tau_min"]
+        jumps = optics.get("time_drift_jump_per_min")
         self.sample = lab.TemperatureSample(self.X0, OPTICS["T_ref_C"], s["T_c"], OPTICS["T_step_C"], s["y_seed"] + seed,
-                                            None if tau_min is None else 60.0 * tau_min, optics["time_drift_step_s"])
+                                            None if tau_min is None else 60.0 * tau_min, optics["time_drift_step_s"],
+                                            None if jumps is None else jumps / 60.0, optics.get("time_drift_jump_rad", 0.0))
         self.E_test = lab.make_slm_patterns(s["n_test"], s["N"], np.random.default_rng(s["test_seed"] + seed))
         self.ggs_rng = np.random.default_rng(s["ggs_seed"] + seed)
 
@@ -144,6 +152,8 @@ class SimLab(Lab):
         self.state = None                                 # nothing is recorded during the warm-up
         self._advance(s["warmup_s"])
         self.clock = 0.0                                  # the clock starts after the warm-up
+        if sample_at_start:
+            self.fake.X_true = self.sample.at(self.box.T, self.clock)
 
         self.actor = "operator"
         self.state = state
@@ -301,6 +311,20 @@ class SimLab(Lab):
 LabAPI = SimLab                     # the old name of the simulated lab
 
 
+def warm_lab(seed: int = 0, variant: str = "closed", **kwargs) -> SimLab:
+    """The simulated lab in the real warmed-up SLM state (REAL_WARM): time drift with this run's own tau_field (drawn
+    log-uniform in tau_field_range_min with rng (draw_seed, seed); "open": x box_open_factor), sudden jumps, the
+    calibrated camera and the real lab times. kwargs go to SimLab (state, run_name, box_settings). lab.drift_tau_min
+    is the drawn tau (min)."""
+    w = REAL_WARM
+    lo, hi = np.log(w["tau_field_range_min"])
+    tau = float(np.exp(np.random.default_rng([w["draw_seed"], seed]).uniform(lo, hi)))
+    tau *= {"closed": 1.0, "open": w["box_open_factor"]}[variant]
+    optics = {"time_drift_tau_min": tau, "time_drift_jump_per_min": w["eta_jumps_per_min"],
+              "time_drift_jump_rad": w["jump_rad"]}
+    return SimLab(seed, lab_settings=optics, sim_settings=w["sim"], sample_at_start=True, **kwargs)
+
+
 if __name__ == "__main__":
     api = LabAPI(seed=0)
 
@@ -362,4 +386,20 @@ if __name__ == "__main__":
             raise AssertionError(f"set_duty({duty}, {timeout_s}) must raise")
         except ValueError as error:
             print(f"set_duty out of range: {error}")
+
+    # The warm setting: only when asked for (the default lab has no time drift, no jumps, no background).
+    assert api.drift_tau_min is None and api.sample.jump_rate_per_s is None and api.fake.background == 0.0
+    warm = [warm_lab(seed) for seed in range(3)]
+    taus = [w.drift_tau_min for w in warm]
+    lo, hi = REAL_WARM["tau_field_range_min"]
+    open_lab = warm_lab(0, "open")
+    print(f"warm_lab: tau_field {', '.join(f'{t:.1f}' for t in taus)} min (range {lo:g} .. {hi:g}); box open "
+          f"{open_lab.drift_tau_min:.1f} min; map {warm[0].s['measure_map_s']} s, background {warm[0].fake.background:g}")
+    assert all(lo <= t <= hi for t in taus) and len(set(taus)) == 3
+    assert warm_lab(1).drift_tau_min == taus[1], "the same seed must draw the same tau"
+    assert np.isclose(open_lab.drift_tau_min, taus[0] * REAL_WARM["box_open_factor"])
+    assert warm[0].s["measure_map_s"] == REAL_WARM["sim"]["measure_map_s"] and warm[0].sample.jump_rate_per_s > 0
+    T_ref = OPTICS["T_ref_C"]
+    assert np.array_equal(warm[0].sample.at(T_ref + 0.5), warm[0].sample.at(T_ref)), "warm: no box temperature dependence"
+    assert np.allclose(warm[0].fake.X_true, warm[0].sample.at(T_ref, 0.0)), "warm: the sample at clock 0 after the warm-up"
     print("lab_api.py self-test passed")

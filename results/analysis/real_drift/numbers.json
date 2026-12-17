@@ -1,0 +1,155 @@
+{
+  "real": {
+    "runs": {
+      "27 Nov 11:57 first run": {
+        "tau_I_min": 6.259746050274219,
+        "fit_time_below_level_min": 4.3389253257688285,
+        "time_below_level_min": 4.338089593251547,
+        "duration_min": 9.844139234224956,
+        "n_frames": 60,
+        "fit_corr_at_5_min": 0.44988897546869067,
+        "corr_at_5_min": 0.4662730460218391,
+        "fit_corr_at_10_min": 0.20240009024826816,
+        "corr_at_10_min": null,
+        "noise": {
+          "residual_std": 0.004441885847520548,
+          "first_step_corr": 0.9868254569205102,
+          "median_abs_step": 0.013300191166151332,
+          "drop_limit": 0.039900573498453995,
+          "n_drops": 1,
+          "drop_sizes": [
+            0.0468
+          ],
+          "max_drop": 0.04676315324378322,
+          "n_drops_whole_run": 1
+        }
+      },
+      "27 Nov 12:19 box closed": {
+        "tau_I_min": 10.907167719535998,
+        "fit_time_below_level_min": 7.560272552690824,
+        "time_below_level_min": 7.534393735726675,
+        "duration_min": 9.934488745530446,
+        "n_frames": 54,
+        "fit_corr_at_5_min": 0.6322855620147639,
+        "corr_at_5_min": 0.6255844173384604,
+        "fit_corr_at_10_min": 0.3997850319323259,
+        "corr_at_10_min": null,
+        "noise": {
+          "residual_std": 0.004381285576878137,
+          "first_step_corr": 0.9899365267255628,
+          "median_abs_step": 0.01125317025285072,
+          "drop_limit": 0.03375951075855216,
+          "n_drops": 0,
+          "drop_sizes": [],
+          "max_drop": 0.0,
+          "n_drops_whole_run": 0
+        }
+      },
+      "27 Nov 12:32 box open": {
+        "tau_I_min": 6.20187382573196,
+        "fit_time_below_level_min": 4.298811356494629,
+        "time_below_level_min": 1.9586110909779866,
+        "duration_min": 9.858680466810862,
+        "n_frames": 55,
+        "fit_corr_at_5_min": 0.44654819154033526,
+        "corr_at_5_min": 0.5001387322485991,
+        "fit_corr_at_10_min": 0.19940528736794394,
+        "corr_at_10_min": null,
+        "noise": {
+          "residual_std": 0.054652283303904994,
+          "first_step_corr": 0.7811488273980107,
+          "median_abs_step": 0.04749981388769803,
+          "drop_limit": 0.14249944166309408,
+          "n_drops": 3,
+          "drop_sizes": [
+            0.1791,
+            0.155,
+            0.1477
+          ],
+          "max_drop": 0.17909894598759252,
+          "n_drops_whole_run": 3
+        }
+      },
+      "2 Dec 14:08 60 min": {
+        "tau_I_min": 4.86316093419761,
+        "fit_time_below_level_min": 3.3708862901483427,
+        "time_below_level_min": 3.500266666666664,
+        "duration_min": 59.83801666666667,
+        "n_frames": 360,
+        "fit_corr_at_5_min": 0.3576723677272271,
+        "corr_at_5_min": 0.3849936148779515,
+        "fit_corr_at_10_min": 0.12792952263560078,
+        "corr_at_10_min": 0.10866654133568934,
+        "noise": {
+          "residual_std": 0.004051548246385097,
+          "first_step_corr": 0.9583462309040708,
+          "median_abs_step": 0.012678286273526573,
+          "drop_limit": 0.03803485882057972,
+          "n_drops": 0,
+          "drop_sizes": [],
+          "max_drop": 0.0,
+          "n_drops_whole_run": 61
+        }
+      }
+    },
+    "pooled": {
+      "tau_I_min": 6.389124626323995,
+      "fit_time_below_level_min": 4.428603720982592,
+      "time_below_level_min": null,
+      "duration_min": 59.83801666666667,
+      "n_frames": 529,
+      "fit_corr_at_5_min": 0.45722493045407026,
+      "corr_at_5_min": null,
+      "fit_corr_at_10_min": 0.20905463702872937,
+      "corr_at_10_min": null,
+      "n_runs": 4
+    }
+  },
+  "simulated_match": {
+    "tau_field_min": 14.856262455247187,
+    "tau_I_min": 6.38890910148803,
+    "ratio_field_over_I": 2.325320679830464,
+    "tau_I_noise_free_min": 7.74083176258242,
+    "ratio_noise_free": 1.9192075103684965,
+    "first_step_corr_mean": 0.7814571248331668,
+    "first_step_corr_noise_free_mean": 0.9763006819128955,
+    "residual_std_mean": 0.05443759305315593,
+    "n_drops_mean": 0.8,
+    "lab_noise": {
+      "noise_level": 0.04,
+      "bit_depth": 8,
+      "full_scale": 640,
+      "phase_error": 0.3,
+      "flicker": 0.05
+    },
+    "N": 64,
+    "M": 64,
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "dt_s": 10,
+    "duration_min": 60.0
+  },
+  "settings": {
+    "data_dir": "results/from_lab_2026-12-02/real_box/stability",
+    "runs": {
+      "27 Nov 11:57 first run": "2026-11-27_11-57-40.npz",
+      "27 Nov 12:19 box closed": "2026-11-27_12-19-19_box.npz",
+      "27 Nov 12:32 box open": "2026-11-27_12-32-38_box.npz",
+      "2 Dec 14:08 60 min": "2026-12-02_14-08-57.npz"
+    },
+    "level": 0.5,
+    "smooth_frames": 5,
+    "drop_factor": 3.0,
+    "noise_window_min": 10.0
+  }
+}
