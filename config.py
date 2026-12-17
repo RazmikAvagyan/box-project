@@ -451,6 +451,13 @@ REAL_DRIFT = {
     "sim_tau_field_min": 10.0,     # min, field tau of the ratio check in the self-test [estimate]
     "match_rel_tol": 1e-3,         # bisection on log tau_field stops at this relative width [estimate]
     "plot_zoom_min": 12.0,         # min, right panel of the figure [source: task]
+    # analysis/drift_vs_slm_warming.py: drift against the SLM warming rate (60 min run REAL_WARM drift_npz)
+    "warming_plot_window_min": 15.0,   # min, plot: lag curves in windows of this length [source: task]
+    "warming_plot_max_lag_min": 15.0,  # min, plot: lags up to this (at most the window) [source: task]
+    "warming_table_window_min": 20.0,  # min, table: tau_I and SLM rate per window of this length [source: task]
+    "warming_table_max_lag_min": 10.0, # min, table: lags fitted [source: REAL_WARM max_lag_min]
+    "warming_eta_run": "rules 2 Dec 14:45",   # agent run (REAL_WARM agent_runs key) with the single long map [source: task]
+    "warming_eta_map": 1,          # its map index (map 0 lasted 150 s and is left out) [source: REAL_WARM skip_maps]
     "plot_dpi": 200,               # thesis size [estimate]
     # Found numbers (a record; the script computes them again and does not read them). OPTICS time_drift_tau_min stays None.
     "tau_I_pooled_min": 6.39,      # min, intensity decay, pooled fit of all four runs [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]

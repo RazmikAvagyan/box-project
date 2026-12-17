@@ -135,15 +135,18 @@ def lab_times(folders: list[Path]) -> dict:
     return {"measure_map_s": float(a), "check_map_s": float(b)}
 
 
-def lagged_correlation(frames: np.ndarray, t_s: np.ndarray, start_min: float) -> dict:
-    """Frames (n, h, w) from start_min on: correlation per lag (all pairs), the tau_I fit (min) up to max_lag_min, the
-    frame-to-frame correlations, and the SLM-independent jump count (dips below 1 - jump_factor x median loss)."""
-    sel = t_s >= 60.0 * start_min
+def lagged_correlation(frames: np.ndarray, t_s: np.ndarray, start_min: float, end_min: float | None = None,
+                       max_lag_min: float | None = None) -> dict:
+    """Frames (n, h, w) from start_min to end_min (None: the end): correlation per lag (all pairs), the tau_I fit (min)
+    up to max_lag_min (None: REAL_WARM max_lag_min; at most the window), the frame-to-frame correlations, and the
+    SLM-independent jump count (dips below 1 - jump_factor x median loss)."""
+    sel = (t_s >= 60.0 * start_min) & (t_s < np.inf if end_min is None else t_s < 60.0 * end_min)
     F = frames[sel].reshape(sel.sum(), -1).astype(float)
     Z = (F - F.mean(1, keepdims=True)) / F.std(1, keepdims=True)
     C = Z @ Z.T / F.shape[1]
     dt = float(np.median(np.diff(t_s)))
-    n_lag = int(round(60.0 * SETTINGS["max_lag_min"] / dt)) + 1
+    lag_min = SETTINGS["max_lag_min"] if max_lag_min is None else max_lag_min
+    n_lag = min(int(round(60.0 * lag_min / dt)) + 1, int(sel.sum()))
     corr = np.array([np.mean(np.diag(C, k)) for k in range(n_lag)])
     lags = np.arange(n_lag) * dt
     neighbour = np.diag(C, 1)

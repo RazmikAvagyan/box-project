@@ -1128,6 +1128,37 @@ def plot_eta_runs(real: tuple[np.ndarray, np.ndarray, np.ndarray], panels: dict[
     return _save(fig, path, dpi)
 
 
+def plot_drift_vs_slm_warming(curves: dict[str, tuple[np.ndarray, np.ndarray]], eta: tuple[np.ndarray, np.ndarray],
+                              T_s: float, ref: tuple[str, np.ndarray, np.ndarray], path: str | Path, title: str,
+                              dpi: int = 150) -> Path:
+    """Left: frame correlation against the lag, one curve per window (label -> (lags_s, corr), each (k,)), the first
+    the fastest-warming. Right: eta / eta at the map time (age_s, rel (n,)) with the fit exp(-t / T_s) dashed, against
+    the reference window's lag curve (label, lags_s, corr). Time in min."""
+    fig, (ax_c, ax_e) = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 1.3, FIGSIZE[1]), sharey=True, layout="constrained")
+    fig.suptitle(title)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for (label, (lags, corr)), color in zip(curves.items(), colors):
+        ax_c.plot(lags / 60.0, corr, color=color, linewidth=1.5, marker=".", markersize=3, label=label)
+    ax_c.set_xlabel("time between the two frames (min)")
+    ax_c.set_ylabel("correlation (frames) / η ratio")
+    ax_c.set_title("frame correlation by lag, per 15 min window", fontsize=11)
+    ax_c.legend(loc="upper left", bbox_to_anchor=(0.0, -0.15), fontsize=9)
+    age, rel = eta
+    ax_e.plot(age / 60.0, rel, color="C3", linewidth=1.2, marker=".", markersize=5, label="η / η at the map time")
+    t_fit = np.linspace(0.0, age.max() / 60.0, 300)
+    ax_e.plot(t_fit, np.exp(-60.0 * t_fit / T_s), color="black", linewidth=1.5, linestyle="--",
+              label=f"fit exp(-t / {T_s / 60.0:.1f} min)")
+    ax_e.plot(ref[1] / 60.0, ref[2], color=colors[0], linewidth=1.5, marker=".", markersize=3,
+              label=f"frame correlation, {ref[0]}")
+    ax_e.set_xlabel("time since the map / between the frames (min)")
+    ax_e.set_title("η after the single long map", fontsize=11)
+    ax_e.legend(loc="upper left", bbox_to_anchor=(0.0, -0.15), fontsize=9)
+    for ax in (ax_c, ax_e):
+        ax.axhline(0.0, color="grey", linewidth=1.0)
+        ax.grid(alpha=GRID_ALPHA)
+    return _save(fig, path, dpi)
+
+
 def plot_lagged_correlation(lags_s: np.ndarray, curves: dict[str, np.ndarray], path: str | Path, title: str,
                             dpi: int = 150) -> Path:
     """Correlation of d(corr)/dt with each temperature rate (name -> (n_lags,)) against the lag in min (positive: the
@@ -1297,6 +1328,10 @@ if __name__ == "__main__":
                                       "p10": np.linspace(38, 33, 5), "p90": np.linspace(44, 39, 5),
                                       "singles": [(0, np.arange(5.0) * 30, np.linspace(42, 35, 5), np.array([90.0]))]}},
                           35.0, out / "eta_runs.png", "Eta runs"),
+            plot_drift_vs_slm_warming({"0-15 min": (np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 3))},
+                                      (np.arange(1.0, 5.0) * 60, np.exp(-np.arange(1.0, 5.0) / 20)), 1200.0,
+                                      ("0-15 min", np.arange(5.0) * 60, np.exp(-np.arange(5.0) / 3)),
+                                      out / "drift_vs_slm_warming.png", "Drift vs SLM warming"),
             plot_drift_run({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, -0.1, 5), "slm_C": np.linspace(24, 25, 5),
                             "box_C": np.full(5, 21.5), "room_C": np.array([20.5, np.nan, 20.5, 20.6, 20.6])},
                            {0.5: 2.0, 0.1: None}, out / "drift_run.png", "Drift run"),
