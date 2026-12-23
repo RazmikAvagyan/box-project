@@ -315,8 +315,8 @@ def main() -> Path:
             plots.plot_map_lifetime(lifetime, SETTINGS["levels"], out / "02_map_lifetime_vs_slm_warming.png",
                                     "Map lifetime vs SLM warming rate, real runs 2026-12-02\none point per map "
                                     f"(≥ {SETTINGS['min_steps_fit']} focus photos before the next map)", dpi),
-            plots.plot_drift_vs_temperature(drift_run, out / "03_drift_correlation_vs_slm_temperature.png",
-                                            "Reference-frame correlation vs SLM temperature\ndrift run 2026-12-02 "
+            plots.plot_drift_vs_temperature(drift_run, out / "03_drift_correlation_vs_temperature.png",
+                                            "Reference-frame correlation vs SLM and box air temperature\ndrift run 2026-12-02 "
                                             "14:08:57, 60 min, box closed", dpi),
             plots.plot_lagged_correlation(lags_s, lagged, out / "04_drift_rate_lagged_correlation.png",
                                           "d(corr)/dt vs temperature rates at different lags\ndrift run 2026-12-02 "

@@ -24,9 +24,16 @@ from config import DRIFT_RUN as SETTINGS
 
 
 def load(path: str | Path) -> dict[str, np.ndarray]:
-    """The run's table as a dict of (n,) arrays by column name."""
+    """The run's table as a dict of (n,) arrays by column name, time from the first frame. Older runs (the lab PC's
+    probe script, 2026-11-27) have no corr column: it is computed from the saved frames (Pearson, all raw pixels, as
+    drift.py does)."""
     saved = np.load(path)
-    return dict(zip([str(c) for c in saved["columns"]], saved["table"].T))
+    run = dict(zip([str(c) for c in saved["columns"]], saved["table"].T))
+    run["t_s"] = run["t_s"] - run["t_s"][0]
+    if "corr" not in run:
+        frames = saved["frames"].reshape(len(saved["frames"]), -1).astype(float)
+        run["corr"] = np.array([np.corrcoef(frames[0], f)[0, 1] for f in frames])
+    return run
 
 
 def crossing_min(run: dict[str, np.ndarray], level: float) -> float | None:

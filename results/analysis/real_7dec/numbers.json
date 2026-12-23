@@ -1,0 +1,46 @@
+{
+  "AI (Gemini) 2 Dec": {
+    "maps": 5,
+    "summary_json_maps": 5,
+    "mean_eta": 36.195450644694105,
+    "share_eta_ge_35_pct": 61.66666666666667,
+    "map_share_pct_maps_only": 2.4059995833623002,
+    "map_share_pct_maps_and_checks": 4.367696687730109,
+    "summary_json_map_time_share_pct": 4.367696687730109,
+    "checks": 24,
+    "slm_start_C": 27.907540132691416,
+    "slm_end_C": 28.63435797578386,
+    "box_start_C": 22.82,
+    "box_end_C": 23.11,
+    "map_times_s": [
+      0.2650000000003274,
+      576.5780000000004,
+      935.5929999999998,
+      1386.656,
+      1745.9530000000004
+    ]
+  },
+  "rules 7 Dec": {
+    "maps": 7,
+    "summary_json_maps": 7,
+    "mean_eta": 38.58667588884066,
+    "share_eta_ge_35_pct": 88.33333333333333,
+    "map_share_pct_maps_only": 3.4858444683071363,
+    "map_share_pct_maps_and_checks": 5.607493768432751,
+    "summary_json_map_time_share_pct": 5.607493768432751,
+    "checks": 27,
+    "slm_start_C": 27.96121458443733,
+    "slm_end_C": 28.63435797578386,
+    "box_start_C": 22.81,
+    "box_end_C": 23.07,
+    "map_times_s": [
+      0.0,
+      304.15599999999995,
+      544.625,
+      814.531,
+      1084.5469999999996,
+      1354.1409999999996,
+      1624.594
+    ]
+  }
+}
