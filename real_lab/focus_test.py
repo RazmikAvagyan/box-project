@@ -25,6 +25,7 @@ import numpy as np
 from analysis import plots
 from config import HARDWARE
 from optics_simulation import metrics
+from real_lab import device_lock, hardware
 from real_lab.hardware import FakeSLM
 from real_lab.lab import RealLab
 
@@ -75,6 +76,7 @@ def main() -> Path:
     parser.add_argument("--phase-scale", type=float, default=None, help="repeat grid 4 with this SLM phase scale")
     parser.add_argument("--quick", action="store_true", help="only grid 4 with map_L_ratio 8 (a short check)")
     args = parser.parse_args()
+    device_lock.start(not hardware.use_fake(True if args.fake else None))
     print("Laser is switched by hand. Wear goggles. The box is not touched.")
     table, kind, start = [], "real", time.monotonic()
     for grid, L_ratio, scale in runs(args.long, args.phase_scale, args.quick):

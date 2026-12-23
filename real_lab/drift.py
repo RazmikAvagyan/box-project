@@ -33,7 +33,7 @@ from config import DRIFT_RUN as SETTINGS
 from config import HARDWARE, REAL_BOX
 from agents.core.lab_api import LabError
 from real_lab.hardware import FakeSLM, Camera, SLM, measure, reference_frame, warm_up
-from real_lab import plot_drift
+from real_lab import device_lock, hardware, plot_drift
 from real_lab.lab import BoxReader
 from real_lab.logger import get_json, read_room
 
@@ -174,6 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--duration_s", type=float, default=SETTINGS["duration_s"])
     parser.add_argument("--interval_s", type=float, default=SETTINGS["interval_s"])
     args = parser.parse_args()
+    device_lock.start(not hardware.use_fake(True if args.fake else None))
     print("Laser is switched by hand. Wear goggles.")
     path, stopped_by = run(args.duration_s, args.interval_s, True if args.fake else None)
     if path is not None:

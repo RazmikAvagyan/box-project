@@ -170,6 +170,17 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
             raise PermissionError(f"{name} refused by the human (HUMAN mode {human.mode!r})")
         return run()
 
+    def reading(get) -> dict:
+        """A box reading (get_temperature / get_status), marked if it is an old one the lab reused after a missed read."""
+        try:
+            result = get()
+        except (TypeError, ValueError) as error:              # null or NaN from the box
+            raise ValueError(f"no sensor data: the box sent no valid number ({error})") from error
+        age = door.reading_age_s()
+        return result if age is None else {
+            **result, "reading_old": True, "reading_age_s": round(age, 1),
+            "reading_note": f"no answer from the box: these are the last good box values, {age:.0f} s old, not live"}
+
     def run_id(run_name: str) -> int:
         """The latest run with this name (ValueError if there is none)."""
         rows = state.query("SELECT MAX(id) AS id FROM runs WHERE name = ?", (run_name,))
@@ -179,14 +190,15 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
     @server.tool()
     async def get_temperature() -> dict:
-        """Box thermometer in °C: Kalman estimate, raw reading, target, and the room temperature (null if unknown)."""
-        return call("get_temperature", {}, door.get_temperature)
+        """Box thermometer in °C: Kalman estimate, raw reading, target, and the room temperature (null if unknown).
+        reading_old true: the box did not answer, the values are old (reading_age_s)."""
+        return call("get_temperature", {}, lambda: reading(door.get_temperature))
 
     @server.tool()
     async def get_status() -> dict:
         """Lab time (s), Kalman temperature, target, control on/off, cooler duty, map age (s), last map check, last
-        focus brightness eta."""
-        return call("get_status", {}, door.get_status)
+        focus brightness eta. reading_old true: the box did not answer, its values are old (reading_age_s)."""
+        return call("get_status", {}, lambda: reading(door.get_status))
 
     @server.tool()
     async def get_log(last_n: int = 20) -> dict:
@@ -286,30 +298,34 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
             return act("start_hold", args, begin)
         return call("start_hold", args, run)
 
+    def hold_info() -> dict:
+        """The hold's state (hold_status without the note)."""
+        if not hold["info"]:
+            return {"running": False}
+        p, alive = hold["progress"], running()
+        status = {"running": alive, **hold["info"], **{k: p.get(k) for k in ("elapsed_s", "steps", "last_duty",
+                                                                           "last_raw", "last_filtered", "csv")}}
+        return status if alive else {**status, "stopped_by": p.get("stopped_by"), "cancelled": p.get("cancelled")}
+
     @server.tool()
     async def hold_status() -> dict:
         """The hold: running, target, duration_s, controller, elapsed_s (lab time), steps, last_duty, last_raw,
         last_filtered, csv (its log), and stopped_by and cancelled when it has ended; {"running": false} if there
         was none."""
-        def run():
-            if not hold["info"]:
-                return {"running": False}
-            p, alive = hold["progress"], running()
-            status = {"running": alive, **hold["info"], **{k: p.get(k) for k in ("elapsed_s", "steps", "last_duty",
-                                                                               "last_raw", "last_filtered", "csv")}}
-            return status if alive else {**status, "stopped_by": p.get("stopped_by"), "cancelled": p.get("cancelled")}
-        return call("hold_status", {}, run, locked=False)
+        return call("hold_status", {}, hold_info, locked=False)
+
+    def stop_hold_now() -> dict:
+        """End the hold (stop_hold without the note, which needs the lock)."""
+        if not stop_running_hold():
+            return {"stopped": False, "running": False}
+        return {"stopped": True, "cancelled": bool(hold["progress"].get("cancelled")) and not running(),
+                "stopped_by": hold["progress"].get("stopped_by")}
 
     @server.tool()
     async def stop_hold() -> dict:
         """End the running hold at once; returns after the hold has given the cooler back to the box's own PID
         (set_duty(-1)), with cancelled true if that went through."""
-        def run():
-            if not stop_running_hold():
-                return {"stopped": False, "running": False}
-            return {"stopped": True, "cancelled": bool(hold["progress"].get("cancelled")) and not running(),
-                    "stopped_by": hold["progress"].get("stopped_by")}
-        return call("stop_hold", {}, run, locked=False)       # not under the lock: the hold needs it to cancel
+        return call("stop_hold", {}, stop_hold_now, locked=False)    # not under the lock: the hold needs it to cancel
 
     @server.tool()
     async def list_runs() -> dict:
@@ -358,6 +374,9 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
         return text
 
     server.shutdown_hold = stop_running_hold      # the exit hook's function, for the self-test
+    server.hold_info, server.lab_lock = hold_info, lock    # quiet reads (a status panel: no notes)
+    # A stop that never waits for the lock (a long action holds it): the caller writes the note later (the chatbot).
+    server.stop_hold_now, server.tool_note = stop_hold_now, note
     return server
 
 
@@ -371,6 +390,10 @@ if __name__ == "__main__":
         for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
             if sig is not None:
                 signal.signal(sig, lambda signum, frame: sys.exit(0))
+        if SETTINGS["lab"] == "real":               # the lock stays until the exit hook has ended a hold
+            from config import REAL_BOX
+            from real_lab import device_lock, hardware
+            device_lock.start(device_lock.controls(hardware.use_fake(None), REAL_BOX["url"], REAL_BOX["read_only"]))
         lab_state = LabState(ROOT / STATE["db_path"], check_same_thread=False)
         build(SafeLab(make_lab(lab_state), "mcp", SETTINGS["role"]), lab_state).run("stdio")
         sys.exit(0)
@@ -477,6 +500,19 @@ if __name__ == "__main__":
         except ToolError as error:
             print(f"map_agent role, set_target: {error}")
             assert "may not call set_target" in str(error)
+
+        # An old reading, reused by the lab after a missed read, is marked for the client.
+        class OldReading(SimLab):
+            """A lab whose last box read was missed 12 s ago."""
+            def reading_age_s(self):
+                return 12.0
+        old_server = build(SafeLab(OldReading(seed=0, state=state, run_name="old"), "mcp", "operator"), state,
+                           Human("off"), report)
+        for name in ("get_temperature", "get_status"):
+            old = json.loads((await old_server.call_tool(name, {})).content[0].text)
+            assert old["reading_old"] and old["reading_age_s"] == 12.0 and "not live" in old["reading_note"]
+        print(f"old reading: {old['reading_note']}")
+        assert "reading_old" not in t and "reading_old" not in status
 
         # The human in the loop: approve_big with a refuse-all approver refuses measure_map, lets wait through.
         human_server = build(door, state, Human("approve_big", lambda proposal: False), report)

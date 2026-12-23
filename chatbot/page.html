@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Box lab chat</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f5f8; --card: #ffffff; --text: #1c2430; --muted: #566274; --line: #dbe1e9;
+    --user: #dce9fb; --reply: #f0f2f6; --accent: #1f5fae; --real: #b3261e; --ok: #1b6e41;
+    --warn-bg: #fff0cc; --warn-text: #6b4500; --shadow: 0 1px 3px rgba(20, 30, 50, .10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161c; --card: #1b2129; --text: #e7ecf3; --muted: #a3afbf; --line: #323b47;
+      --user: #1f3f68; --reply: #27303b; --accent: #2f6fc0; --real: #c23b32; --ok: #23804e;
+      --warn-bg: #46360f; --warn-text: #ffe09a; --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+         font: 15px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 20px; background: var(--card);
+           border-bottom: 1px solid var(--line); }
+  h1 { font-size: 16px; margin: 0; }
+  .switch { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
+  .switch button { padding: 3px 12px; border: none; border-radius: 999px; background: none; color: var(--muted); font-size: 12px;
+                   font-weight: 700; letter-spacing: .03em; }
+  .switch button:disabled { opacity: 1; }
+  .sim #to-sim { background: var(--accent); color: #fff; }
+  .real #to-real { background: var(--real); color: #fff; }
+  body.real header { border-bottom: 3px solid var(--real); }
+  dialog { max-width: 420px; padding: 20px; border: 2px solid var(--real); border-radius: 14px; background: var(--card); color: var(--text); }
+  dialog::backdrop { background: rgba(0, 0, 0, .45); }
+  dialog p { margin: 0 0 14px; }
+  dialog #ask { font-weight: 600; }
+  dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
+  .chip { padding: 3px 12px; border-radius: 999px; font-size: 13px; background: var(--warn-bg); color: var(--warn-text); }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 16px; padding: 16px 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+  #chat { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  #messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: min(85%, 640px); padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 4px; }
+  .assistant { align-self: flex-start; background: var(--reply); border-bottom-left-radius: 4px; }
+  .lab { align-self: center; color: var(--muted); font-size: 13px; padding: 2px 10px; text-align: center; }
+  .notice { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+  .thinking { color: var(--muted); font-style: italic; }
+  .welcome { margin: auto; max-width: 480px; text-align: center; }
+  .welcome h2 { font-size: 20px; margin: 0 0 6px; }
+  .welcome p { color: var(--muted); margin: 0 0 16px; }
+  .examples { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text);
+           padding: 7px 14px; cursor: pointer; }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .primary { background: var(--accent); border-color: transparent; color: #fff; }
+  .approve { background: var(--ok); border-color: transparent; color: #fff; }
+  .danger { background: var(--real); border-color: transparent; color: #fff; }
+  form { display: flex; align-items: flex-end; gap: 10px; padding: 12px; border-top: 1px solid var(--line); }
+  textarea { flex: 1; min-width: 0; resize: none; max-height: 160px; padding: 8px 12px; border: 1px solid var(--line);
+             border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; }
+  aside { overflow-y: auto; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .groups { display: flex; flex-direction: column; gap: 12px; flex: none; }
+  .group { padding: 12px 16px; flex: none; }
+  .group h2 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 14px; }
+  .row span:first-child { color: var(--muted); }
+  .row span:last-child { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .row.warn { background: var(--warn-bg); margin: 2px -8px; padding: 4px 8px; border-radius: 8px; }
+  .row.warn span { color: var(--warn-text); }
+  .row.warn span:last-child { font-weight: 600; }
+  .row label { color: var(--muted); }
+  .row .pick { display: flex; gap: 6px; min-width: 0; }
+  select { flex: 1; font: inherit; font-size: 13px; min-width: 0; max-width: 230px; padding: 3px 6px; border: 1px solid var(--line);
+           border-radius: 8px; background: var(--card); color: var(--text); }
+  #models { flex: none; font-size: 12px; padding: 3px 8px; border-radius: 8px; }
+  #modeltext { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .note { font-size: 13px; color: var(--muted); padding: 0 4px; margin: 0; }
+  .problem { background: var(--warn-bg); color: var(--warn-text); border-radius: 10px; padding: 8px 12px; font-size: 14px; margin: 0; }
+  .old { opacity: .55; }
+  progress { appearance: none; width: 100%; height: 10px; display: block; margin: 8px 0 10px; border: none; border-radius: 5px;
+             background: var(--line); overflow: hidden; }
+  progress::-webkit-progress-bar { background: var(--line); }
+  progress::-webkit-progress-value { background: var(--accent); }
+  progress::-moz-progress-bar { background: var(--accent); }
+  .proposal { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 12px; padding: 10px 14px;
+              background: var(--card); }
+  #messages .proposal { align-self: flex-start; width: min(85%, 460px); }
+  aside .proposal { margin-top: 8px; }
+  .proposal .plan { font-weight: 600; overflow-wrap: anywhere; }
+  .proposal .meta, .proposal .state { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .proposal .buttons { display: flex; gap: 8px; margin-top: 8px; }
+  .proposal.done { border-left-color: var(--ok); }
+  .proposal.failed, .proposal.rejected, .proposal.cancelled { border-left-color: var(--real); }
+  .proposal.done .state, .proposal.failed .state { color: var(--text); }
+  details { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  summary { cursor: pointer; }
+  pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 Menlo, Consolas, monospace; }
+  @media (max-width: 820px) {
+    body { height: auto; min-height: 100vh; }
+    header { padding: 10px 12px; }
+    main { display: flex; flex-direction: column; padding: 12px; gap: 12px; }
+    #chat { height: 72vh; min-height: 380px; flex: none; }
+    #messages { padding: 14px; }
+    .msg, #messages .proposal { max-width: 94%; width: auto; }
+    aside { overflow: visible; }
+  }
+</style>
+</head>
+<body class="{{LAB}}">
+<header>
+  <h1>Box lab</h1>
+  <div class="switch" role="group" aria-label="Lab">
+    <button id="to-sim" type="button">SIMULATED LAB</button><button id="to-real" type="button">REAL LAB</button>
+  </div>
+  <span id="banner" class="chip" hidden>{{BANNER}}</span>
+  <span id="readonly" class="chip" hidden>read-only</span>
+  <span id="busy" class="chip" role="status" hidden></span>
+</header>
+<dialog id="confirm" aria-labelledby="ask">
+  <p id="ask"></p>
+  <p id="asknote" class="note" hidden></p>
+  <div class="buttons"><button id="cancel" type="button" autofocus>Cancel</button><button id="yes" class="danger" type="button">Switch</button></div>
+</dialog>
+<main>
+  <section id="chat" class="card" aria-label="Chat">
+    <div id="messages" aria-live="polite"></div>
+    <form id="form">
+      <textarea id="input" rows="1" aria-label="Message" placeholder="Ask about the lab or ask for an action"></textarea>
+      <button id="send" class="primary" type="submit">Send</button>
+    </form>
+  </section>
+  <aside aria-label="Lab status">
+    <p id="error" class="problem" role="alert" hidden></p>
+    <p id="lost" class="problem" role="alert" hidden></p>
+    <section class="group card" id="proposals" hidden><h2>Proposals</h2></section>
+    <div id="lab" class="groups"></div>
+    <section class="group card" id="hold"><h2>Hold</h2>
+      <div id="holdtext">not read yet</div>
+      <progress id="progress" max="1" value="0" aria-label="Hold progress" hidden></progress>
+      <button id="stop" class="danger" type="button" hidden>Stop hold</button>
+    </section>
+    <section class="group card"><h2>System</h2>
+      <div id="system"></div>
+      <div class="row"><label for="model">AI</label>
+        <span class="pick"><select id="model"></select><button id="models" type="button" title="Read the model lists again">Refresh</button></span></div>
+      <div id="modeltext" class="meta" role="status" hidden></div>
+    </section>
+    <p id="note" class="note"></p>
+  </aside>
+</main>
+<script>
+// All text goes on the page with textContent: answers, results and arguments are never read as HTML.
+const TOKEN = "{{TOKEN}}", REFRESH_MS = {{REFRESH_MS}}, BUSY_REFRESH_MS = {{BUSY_REFRESH_MS}};
+const FINISHED_SHOWN = {{FINISHED_SHOWN}};
+const EXAMPLES = ["What is the status?", "Measure a map", "Focus on point 28", "Hold 20 °C for 10 minutes"];
+const STATES = {waiting: "Waits for your decision", queued: "Approved, waits for the lab", running: "Running...",
+                done: "Done", failed: "Failed", rejected: "Rejected, nothing was run", cancelled: "Cancelled"};
+const $ = (id) => document.getElementById(id);
+const messages = $("messages"), input = $("input"), cards = new Map(), side = new Map();
+let switching = false, menuShown = "", lastModels = null;
+let waiting = false, thinking = null, timer = null, lastGood = null;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+async function api(path, body) {
+  const options = {headers: {"x-chatbot-token": TOKEN, "content-type": "application/json"}};
+  if (body !== undefined) { options.method = "POST"; options.body = JSON.stringify(body); }
+  let response;
+  try { response = await fetch(path, options); }
+  catch (e) { throw new Error("No connection to the chatbot program"); }
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(answer.error || `the chatbot answered with error ${response.status}`);
+  return answer;
+}
+
+function add(node) {
+  const welcome = messages.querySelector(".welcome");
+  if (welcome) welcome.remove();
+  messages.insertBefore(node, thinking);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function details(items) {
+  const box = el("details");
+  box.append(el("summary", "", "Details"));
+  for (const {title, args, result} of items) {
+    box.append(el("div", "", title));
+    box.append(el("pre", "", `${args === undefined ? "" : JSON.stringify(args) + "\n"}${typeof result === "string" ? result : JSON.stringify(result, null, 1)}`));
+  }
+  return box;
+}
+
+function show(role, text, notice, tools, error) {
+  const div = el("div", "msg " + role);
+  if (notice) div.append(el("span", "notice", notice));
+  div.append(el("span", "", text));
+  const ran = (tools || []).filter((t) => !t.proposal);
+  const items = ran.map((t) => ({title: `${t.tool}: ${t.text}`, args: t.args, result: t.result}));
+  if (error) items.push({title: "Error text", result: error});
+  if (items.length) div.append(details(items));
+  add(div);
+}
+
+// One proposal has a card in the chat and one in the side panel; both always show the same state.
+function makeCard(p) {
+  const card = el("div", "proposal"), buttons = el("div", "buttons");
+  card.append(el("div", "plan", p.plan), el("div", "meta", `${p.lab}, proposal ${p.id}, ${p.time}`), el("div", "state"));
+  for (const [label, cls] of [["Approve", "approve"], ["Reject", ""]]) {
+    const b = el("button", cls, label);
+    b.type = "button";
+    b.onclick = () => decide(p.id, label.toLowerCase());
+    buttons.append(b);
+  }
+  card.append(buttons);
+  if (!cards.has(p.id)) cards.set(p.id, []);
+  cards.get(p.id).push(card);
+  return card;
+}
+
+function setCards(p) {
+  for (const card of cards.get(p.id) || []) {
+    const key = `${p.state} ${p.text}`;                 // the text of a started hold changes when it ends
+    if (card.dataset.shown === key) continue;
+    card.dataset.shown = key;
+    card.className = "proposal " + p.state;
+    card.querySelector(".state").textContent = p.text && ["failed", "cancelled"].includes(p.state) ? p.text
+      : p.text && p.state !== "rejected" ? `${STATES[p.state]}. ${p.text}` : STATES[p.state];
+    for (const b of card.querySelectorAll("button")) b.disabled = p.state !== "waiting";
+    card.querySelector(".buttons").hidden = p.state !== "waiting";
+    if (p.state === "done" || p.state === "failed") {
+      const old = card.querySelector("details"), box = details([{title: p.tool, args: p.args, result: p.result}]);
+      if (old) { box.open = old.open; old.replaceWith(box); } else card.append(box);
+    }
+  }
+}
+
+async function decide(id, action) {
+  const set = (disabled, text) => { for (const card of cards.get(id)) {
+    for (const b of card.querySelectorAll("button")) b.disabled = disabled;
+    card.querySelector(".state").textContent = text;
+  } };
+  set(true, "Sending...");
+  try { await api(`/api/proposals/${id}/${action}`, {}); }
+  catch (e) { set(false, e.message); }
+  refresh();
+}
+
+function showProposals(all) {
+  const active = (p) => ["waiting", "queued", "running"].includes(p.state);
+  const finished = all.filter((p) => !active(p)).slice(-FINISHED_SHOWN), shown = new Set();
+  for (const p of all) {
+    if (active(p) || finished.includes(p)) {
+      shown.add(p.id);
+      if (!side.has(p.id)) { side.set(p.id, makeCard(p)); $("proposals").append(side.get(p.id)); }
+    }
+    setCards(p);
+  }
+  for (const [id, card] of side) card.hidden = !shown.has(id);
+  $("proposals").hidden = !shown.size;
+}
+
+function showStatus(s) {
+  document.body.className = s.lab;
+  for (const lab of ["sim", "real"]) $("to-" + lab).setAttribute("aria-pressed", s.lab === lab);
+  $("banner").textContent = s.banner;
+  $("banner").hidden = s.lab === "sim" || !s.optics_fake;      // the real box with the fake SLM and camera
+  if ($("lost").textContent !== s.lost) $("lost").textContent = s.lost;
+  $("lost").hidden = !s.lost;
+  $("readonly").hidden = !s.read_only;
+  $("busy").hidden = !s.busy;
+  $("busy").textContent = s.busy ? `${s.busy}, status ${Math.round(s.age_s)} s old` : "";
+  if (thinking) thinking.textContent = s.busy ? `Thinking... (lab ${s.busy})` : "Thinking...";
+  $("note").textContent = s.note;
+  const groups = s.panel.map((group) => {
+    const box = el("section", "group card");
+    box.append(el("h2", "", group.title));
+    for (const r of group.rows) {
+      const line = el("div", "row" + (r.warn ? " warn" : ""));
+      line.append(el("span", "", r.label), el("span", "", r.value));
+      box.append(line);
+    }
+    return box;
+  });
+  $("system").replaceChildren(...groups.pop().querySelectorAll(".row"));    // Temperature, Map and focus, (Hold), System
+  showModels(s.models);
+  $("lab").replaceChildren(...groups);
+  $("holdtext").textContent = s.hold.text;
+  $("progress").hidden = $("stop").hidden = !s.hold.running;
+  $("progress").value = s.hold.progress;
+  showProposals(s.proposals);
+}
+
+// The menu is rebuilt only when it changed, so an open menu stays open during the refreshes.
+function showModels(models) {
+  const text = JSON.stringify(models), value = (provider, name) => JSON.stringify([provider, name]);
+  lastModels = models;
+  if (text === menuShown || switching) return;
+  menuShown = text;
+  const grey = (label) => { const o = el("option", "", label); o.disabled = true; return o; };
+  const parts = models.active ? [] : [grey("keyword commands (no AI)")];
+  for (const group of models.menu) {
+    if (group.models.length) {
+      const box = el("optgroup");
+      box.label = group.label;
+      for (const {name, note} of group.models) {
+        const mark = value(group.provider, name) === JSON.stringify(models.default) ? " (default)" : "";
+        const o = el("option", "", name + mark + (note ? ` \u2013 ${note}` : ""));
+        o.value = value(group.provider, name);
+        box.append(o);
+      }
+      parts.push(box);
+    }
+    if (group.problem) parts.push(grey(group.problem));
+  }
+  if (models.active && !models.menu.some((g) => g.provider === models.active[0] && g.models.some((m) => m.name === models.active[1]))) {
+    const o = el("option", "", models.active[1]);      // active, but no longer in the list
+    o.value = JSON.stringify(models.active);
+    parts.unshift(o);
+  }
+  $("model").replaceChildren(...parts);
+  if (models.active) $("model").value = JSON.stringify(models.active);
+  else $("model").selectedIndex = 0;
+}
+
+// text: shown under the menu while it runs, and in the chat for a chosen model.
+async function modelCall(text, path, body, done, inChat) {
+  if (switching || waiting) return;
+  switching = true;
+  let checking = null;
+  if (inChat) { checking = el("div", "msg assistant thinking", text); add(checking); }
+  lock();
+  $("modeltext").hidden = false;
+  $("modeltext").textContent = text;
+  try { $("modeltext").textContent = done(await api(path, body)); }
+  catch (e) { $("modeltext").textContent = e.message; }
+  if (checking) checking.remove();
+  switching = false;
+  menuShown = "";
+  if (lastModels) showModels(lastModels);        // back to the model really used, also without a new status
+  lock();
+  refresh();
+}
+
+function lock() {
+  $("send").disabled = waiting || switching;
+  $("model").disabled = $("models").disabled = $("to-sim").disabled = $("to-real").disabled = waiting || switching;
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  let fast = waiting;
+  try {
+    const s = await api("/api/status");
+    showStatus(s);
+    lastGood = Date.now();
+    $("error").hidden = true;
+    setOld(false);
+    fast = fast || s.busy || s.hold.running || s.proposals.some((p) => p.state === "queued" || p.state === "running");
+  } catch (e) {
+    $("error").textContent = `${e.message}. ` + (lastGood ? `The values below are ${Math.round((Date.now() - lastGood) / 1000)} s old.` : "No status.");
+    $("error").hidden = false;
+    setOld(true);
+  }
+  clearTimeout(timer);
+  timer = setTimeout(refresh, fast ? BUSY_REFRESH_MS : REFRESH_MS);
+}
+
+function setOld(old) { for (const id of ["lab", "hold", "system"]) $(id).classList.toggle("old", old); }
+
+function fit() { input.style.height = "auto"; input.style.height = input.scrollHeight + 2 + "px"; }
+
+function setWaiting(on) {
+  waiting = on;
+  lock();
+  if (on) { thinking = null; const t = el("div", "msg assistant thinking", "Thinking..."); add(t); thinking = t; }
+  else if (thinking) { thinking.remove(); thinking = null; }
+}
+
+function showAnswer(role, r) {
+  show(role, r.answer, r.notice, r.tools, r.error);
+  for (const t of r.tools || []) if (t.proposal) { add(makeCard(t.proposal)); setCards(t.proposal); }
+}
+
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const message = input.value.trim();
+  if (!message || waiting || switching) return;
+  input.value = "";
+  fit();
+  show("user", message);
+  setWaiting(true);
+  refresh();
+  try {
+    const r = await api("/api/chat", {message});
+    setWaiting(false);
+    showAnswer("assistant", r);
+  } catch (e) {
+    setWaiting(false);
+    show("lab", `Not answered: ${e.message}`);
+    if (!input.value) { input.value = message; fit(); }
+  }
+  refresh();
+};
+
+input.oninput = fit;
+input.onkeydown = (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("form").requestSubmit(); }
+};
+
+$("model").onchange = () => {
+  const [provider, model] = JSON.parse($("model").value);
+  modelCall(`Checking ${model}...`, "/api/model", {provider, model}, (r) => {
+    if (r.changed) return r.text;
+    show("assistant", r.text, "", [], r.error);
+    return "Not changed, see the chat.";
+  }, true);
+};
+$("models").onclick = () => modelCall("Reading the model lists...", "/api/models/refresh", {}, () => "Model lists read.");
+
+// The switch: the server checks the real lab first (it only reads), then the page asks, then the server switches.
+async function switchLab(lab, confirmed) {
+  if (switching || waiting || document.body.className === lab) return;
+  switching = true;
+  lock();
+  const checking = el("div", "msg assistant thinking", confirmed || lab === "sim" ? "Switching the lab..." : "Checking the real lab...");
+  add(checking);
+  let r = {};
+  try { r = await api("/api/lab", {lab, confirmed}); }
+  catch (e) { r = {text: e.message}; }
+  checking.remove();
+  switching = false;
+  lock();
+  if (r.ask) {
+    $("ask").textContent = r.ask;
+    $("asknote").textContent = r.note;
+    $("asknote").hidden = !r.note;
+    $("confirm").showModal();
+    return;
+  }
+  show("assistant", r.text, "", [], r.error);
+  refresh();
+}
+$("to-sim").onclick = () => switchLab("sim", false);
+$("to-real").onclick = () => switchLab("real", false);
+$("cancel").onclick = () => $("confirm").close();
+$("yes").onclick = () => { $("confirm").close(); switchLab("real", true); };
+
+$("stop").onclick = async () => {
+  $("stop").disabled = true;
+  $("holdtext").textContent = "Stopping...";
+  try { show("lab", (await api("/api/stop_hold", {})).text); }
+  catch (e) { show("lab", `Stop hold: ${e.message}`); }
+  $("stop").disabled = false;
+  refresh();
+};
+
+function welcome() {
+  const box = el("div", "welcome"), examples = el("div", "examples");
+  box.append(el("h2", "", "What would you like to do?"),
+             el("p", "", "Ask about the lab or ask for an action. An action that changes something becomes a proposal and runs only when you approve it."));
+  for (const text of EXAMPLES) {
+    const b = el("button", "", text);
+    b.type = "button";
+    b.onclick = () => { input.value = text; fit(); input.focus(); };
+    examples.append(b);
+  }
+  box.append(examples);
+  messages.append(box);
+}
+
+(async () => {
+  welcome();
+  try {
+    for (const m of (await api("/api/history")).history)
+      if (!m.decision) showAnswer(m.role, {answer: m.text, ...m});      // a decision is on the proposal's card
+  } catch (e) { /* refresh() shows the problem */ }
+  refresh();
+})();
+</script>
+</body>
+</html>

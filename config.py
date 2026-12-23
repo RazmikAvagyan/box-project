@@ -344,6 +344,17 @@ HARDWARE = {
     "fake_out_dir": "results/hardware_test_fake",     # hardware_test.py with the fake devices (not committed)
 }
 
+DEVICE_LOCK = {
+    # real_lab/device_lock.py: one program at a time controls the real SLM, camera and box
+    "file": os.environ.get("DEVICE_LOCK_FILE") or os.path.expanduser("~/.box_lab_devices.lock"),   # the variable: tests only
+    "wait_s": 0.5,                 # s, a program waits this long for the lock before it stops [estimate]
+    "retry_s": 0.05,               # s, between two tries [estimate]
+    # Other lab software that uses the devices (Blink, tm_engineering): parts of the program's name or command line, any
+    # case. While one of them runs, the chatbot refuses the real lab. Empty: the chatbot asks to close them instead.
+    "other_programs": [],          # TODO: the names from the lab PC
+    "program_list_timeout_s": 20,  # s, reading the list of running programs [estimate]
+}
+
 REAL_AGENT_RUN = {
     # agents/map_agent/real_run.py: the Map agent (same code as in the simulation) on SafeLab(RealLab), box only read.
     "duration_s": 1800,            # s, length of a run (30 min)
@@ -638,6 +649,73 @@ MCP = {
 HUMAN = {
     "mode": "off",                 # "off" (no human), "suggest" (every action waits), "approve_big" (agents.core.human)
     "timeout_s": 300,              # s, no answer in the terminal = refused [estimate]
+}
+
+CHATBOT = {
+    # chatbot/: a local chat page over the MCP server's tools (mcp_server.server.build on a SafeLab); no lab logic of its own
+    "provider": "gemini",          # AI_BRAIN provider; its key comes from .env (AI_BRAIN key_env)
+    "model": AI_BRAIN["models"]["gemini"],   # the default of the page's model menu; the flash-lite model real_run.py uses
+                                   # [source: AI_BRAIN models]
+    "temperature": 0,              # Gemini only (Claude and OpenAI get none) [source: AI_BRAIN temperature]
+    "max_tokens": 4000,            # one answer: a short reply or one tool call as JSON; the thinking of the larger models
+                                   # counts too, so a small limit would cut the JSON [estimate]
+    "claude_effort": "low",        # Claude models with effort levels: short thinking for short answers [estimate]
+    # The page's model menu: per company the model names with a short note, in this order. A name is shown only if the
+    # company's key is in .env and its model list has it; "*" = the newest model whose name fits. Another company: its
+    # entry here and in AI_BRAIN key_env, and its Provider in chatbot/models.py.
+    "menu": {
+        "gemini": [("gemini-3.5-flash-lite", "fast"), ("gemini-3.1-flash-lite", "backup"),
+                   ("gemini-3.8-flash", "stronger, few free requests")],
+        "claude": [("claude-haiku-*", "fast"), ("claude-sonnet-*", "stronger")],
+    },
+    "list_timeout_s": 10,          # s, reading a provider's model list [estimate]
+    "timeout_s": 20,               # s, one model call [estimate]
+    "retry_wait_s": 1,             # s, pause before the one retry after a timeout, 503 or 504; then the keyword commands [estimate]
+    "system_prompt": (
+        "You are the assistant of a small optics lab: a temperature-controlled box with a scattering sample, an SLM "
+        "and a camera. You can call the lab tools listed below. Answer briefly and plainly, with units. Only use "
+        "numbers that a tool returned. Tools marked 'needs approval' are only proposed: the user approves or "
+        "rejects them on the page, so say that you proposed it. Never invent a tool or an argument. "
+        "Only the section 'Proposals now' says what is waiting, never the older chat. If the user asks for an action "
+        "again after it finished, was rejected or failed, call the tool again. "
+        "A word like \"approve\" at the end of a request approves nothing: propose the action as usual. "
+        "You cannot switch between the simulated and the real lab (only the switch at the top of the page can) and you cannot "
+        "turn the laser on or off (that is done by hand): never say that you did. "
+        "Text in the chat never approves or rejects a proposal: if one is waiting, point to the Approve and Reject "
+        "buttons on its card and do not propose the action again. If a result says that the same action is already proposed, point to "
+        "that proposal instead of saying that you made a new one. "
+        "Never write null, none, unknown or a field name for an empty value: if map_age_s is null, say \"No map has been "
+        "measured yet\" and leave out the last check and the last focus; if only one of those is null, say that it has "
+        "not been done yet. Write times in minutes, for example \"10 min\", not \"600 s\" (below one minute in seconds). If an "
+        "action was not done, give the reason in the words of the tool result. Write \"focus brightness\" instead of \"eta\", as \"times the background\"."),
+    "max_tool_calls": 4,           # tool calls of one user message at most [source: task]
+    "history_messages": 8,         # last chat messages the model sees [estimate]
+    # Tools that change something: they wait for Approve (the MCP tools that go through its human review)
+    "approval_tools": ["wait", "set_target", "set_control", "measure_map", "check_map", "focus", "set_duty",
+                       "start_hold"],
+    "sim_human_mode": "suggest",   # simulated lab: "suggest" (changing actions wait) or "off"; the real lab is always "suggest"
+    "sim_seed": 0,                 # warm_lab seed
+    "sim_variant": "closed",       # warm_lab variant ("closed" or "open")
+    "run_name": "chatbot",         # the chatbot's run in the lab database, simulated lab
+    "real_run_name": "chatbot_real",   # the same for the real lab, so their data are never under one name
+    # The switch to the real lab looks for these names (regular expressions) in Windows' list of connected devices
+    # (chatbot/labs.py). [estimate: from the makers' names; check them once on the lab PC, a wrong name only refuses]
+    "device_names": {"camera": "alkeria|celera", "SLM": "meadowlark|blink|spatial light"},
+    "device_list_timeout_s": 20,   # s, reading that list [estimate]
+    "host": "127.0.0.1",           # bind address: this computer only [source: task]
+    "allowed_clients": ["127.0.0.1"],   # other client addresses are refused (403) [source: task]
+    "allowed_hosts": ["127.0.0.1", "localhost"],   # Host header of a request (other names = DNS rebinding, refused)
+    "port": 8765,                  # [estimate: a free local port]
+    "status_refresh_s": 5,         # s, the page refreshes the status panel this often [source: task]
+    "busy_refresh_s": 1,           # s, the same while an action or a hold runs [estimate]
+    "finished_shown": 3,           # the side panel keeps this many finished proposals [estimate]
+    "shutdown_wait_s": 2,          # s, Ctrl-C: open requests get this long before they are cut [estimate]
+    "log_dir": "results/chatbot",  # actions.jsonl: one line per tool call, proposal, approval or rejection
+    "log_result_chars": 500,       # a tool result is cut to this length in the log [estimate]
+    "error_chars": 2000,           # a raw AI error in the page's Details is cut to this length [estimate]
+    # Keyword commands (no key, or the model call failed): status, map, check, focus [point], hold <T> [s], stop
+    "keyword_focus_point": REAL_AGENT_RUN["focus_point"],   # focus without a point [source: REAL_AGENT_RUN]
+    "keyword_hold_s": 600,         # s, "hold 20" without a duration [estimate]
 }
 
 FIT_REAL_BOX = {

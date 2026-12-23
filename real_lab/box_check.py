@@ -4,7 +4,8 @@ box_check.py - look at the box from the command line, and write a target or PID 
 Prints the box status (temperature, filtered, target, duty, and manual if the box says) from BOX_URL. With --set-target
 T, --set-pid KP KI KD or --set-duty DUTY [--timeout-s S] it writes through SafeLab(RealLab) as the operator (the same
 hard limits and the same POSTs as the agents), but only with BOX_WRITE=1 in .env, and only after printing what it will
-send and a "y" to the y/N question. A write is never retried. --set-duty -1 cancels manual mode.
+send and a "y" to the y/N question. A write to the real box needs the device lock (real_lab/device_lock.py): not sent while
+another program controls the devices. A write is never retried. --set-duty -1 cancels manual mode.
 
 python -m real_lab.box_check                          status only
 python -m real_lab.box_check --set-target 20          new target (C)
@@ -21,6 +22,7 @@ from urllib.parse import urljoin
 from agents.core.lab_api import LabError
 from agents.core.safe_lab import SafeLab, duty_outside, pid_outside
 from config import LAB_LIMITS, REAL_BOX
+from real_lab import device_lock
 from real_lab.lab import RealLab
 from real_lab.logger import get_json
 
@@ -72,6 +74,22 @@ def main(argv: list[str] | None = None, settings: dict | None = None, box_url: s
     if problem:
         print(f"not sent: {problem}")
         return 1
+    held = None
+    if device_lock.real_box(box_url):
+        try:
+            held = device_lock.acquire()
+        except device_lock.DevicesInUse as error:
+            print(f"not sent: {error}")
+            return 1
+    try:
+        return send(args, s, box_url, path, body, ask)
+    finally:
+        if held is not None:
+            held.release()
+
+
+def send(args: argparse.Namespace, s: dict, box_url: str, path: str, body: dict, ask) -> int:
+    """Show the write, ask, and send it through SafeLab; returns the exit code of main()."""
     print(f"will send: POST {urljoin(box_url, path)} {body}")
     if ask("Send? [y/N] ").strip().lower() != "y":
         print("nothing sent")

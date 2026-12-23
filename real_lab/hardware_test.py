@@ -25,6 +25,7 @@ import numpy as np
 
 from analysis import plots
 from config import HARDWARE as SETTINGS
+from real_lab import device_lock, hardware
 from real_lab.hardware import Camera, FakeSLM, SLM, intensity, measure, reference_frame, slm_frame, warm_up
 
 
@@ -42,6 +43,7 @@ def main() -> Path:
                         help="trigger off: free-running camera, no SLM output pulse (if triggered frames time out)")
     args = parser.parse_args()
     s = {**SETTINGS, "trigger": SETTINGS["trigger"] and not args.no_trigger}
+    device_lock.start(not hardware.use_fake(True if args.fake else None))
     print("Laser is switched by hand. Wear goggles.")
     print("trigger: " + (f"external (SLM output pulse -> camera input {s['trigger_input']}, delay {s['trigger_delay']})"
                          if s["trigger"] else "off (free-running camera, no SLM pulse)"))

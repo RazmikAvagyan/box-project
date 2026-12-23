@@ -146,11 +146,14 @@ class PlanAnswer(BaseModel):
     reason: str
 
 
-def chat_model(provider: str, key: str, max_tokens: int | None = None, timeout_s: float | None = None):
+def chat_model(provider: str, key: str, max_tokens: int | None = None, timeout_s: float | None = None,
+               model: str | None = None, temperature: float | None = None):
     """The LangChain chat model for a provider ("claude", "gemini", "openai") with the AI_BRAIN model and key; the
-    limits are AI_BRAIN's unless given (the data analyst has its own); no retries, so a failed call falls back to
-    the rules at once."""
-    s = {**SETTINGS, **({"max_tokens": max_tokens} if max_tokens else {}), **({"timeout_s": timeout_s} if timeout_s else {})}
+    limits are AI_BRAIN's unless given (the data analyst has its own; the chatbot also its own model name and
+    temperature); no retries, so a failed call falls back to the rules at once."""
+    s = {**SETTINGS, **({"max_tokens": max_tokens} if max_tokens else {}), **({"timeout_s": timeout_s} if timeout_s else {}),
+         **({"models": {**SETTINGS["models"], provider: model}} if model else {}),
+         **({"temperature": temperature} if temperature is not None else {})}
     if provider == "claude":
         from langchain_anthropic import ChatAnthropic
         return ChatAnthropic(model=s["models"]["claude"], anthropic_api_key=key, max_tokens=s["max_tokens"],

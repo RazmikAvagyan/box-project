@@ -128,6 +128,18 @@ class SafeLab:
         """The lab status (see the lab)."""
         return self._as_actor(self._lab.get_status)
 
+    def read_status(self) -> dict:
+        """The lab status without a log line (Lab.read_status)."""
+        return self._lab.read_status()
+
+    def reading_age_s(self) -> float | None:
+        """Age in s of the last temperature / status reading if it was an old one, reused; None if live (Lab.reading_age_s)."""
+        return self._lab.reading_age_s()
+
+    def info(self) -> dict:
+        """{"optics_fake", "box_read_only"} (Lab.info)."""
+        return self._lab.info()
+
     def truth(self) -> dict | None:
         """{"T_true": ...} on the simulated lab (for plots only), None on the real lab."""
         return self._lab.truth()

@@ -99,6 +99,8 @@ def _first_reaction(data: dict, after_s: float) -> dict | None:
 
 def temperature(data: dict) -> list[dict]:
     """Share of time within the thesis limit and the swing band, the largest deviation, periods outside the band."""
+    if not len(data["t"]):
+        return []
     t, dev, band, limit = data["t"], data["dev"], THERMOSTAT["swing_band_C"], THERMOSTAT["limit_C"]
     within = float(np.mean(np.abs(dev) <= limit))
     in_band = float(np.mean(np.abs(dev) < band))
@@ -157,7 +159,9 @@ def events(data: dict) -> list[dict]:
 
 def lab_time(data: dict) -> list[dict]:
     """Lab time per action (each action lasts until the next one starts), and time wasted on maps or checks
-    started while the box was outside the band."""
+    started while the box was outside the band. The end of the run is its last temperature row: nothing without one."""
+    if not len(data["t"]):
+        return []
     actions, end = data["actions"], float(data["t"][-1])
     starts = [a["t_s"] for a in actions] + [end]
     spent, wasted = {}, 0.0
@@ -283,7 +287,8 @@ GENERAL_TOOLS = {
     "events": (events, "Cooler failure and target changes as seen in the data, the first agent reaction and the time "
                "until the box was back in the band.", lambda d: d["counts"]["temperatures"] > 0),
     "lab_time": (lab_time, "Lab time on measure_map, check_map, focus, waiting and other actions, and the time wasted "
-                 "on maps or checks while the box was outside the band.", lambda d: d["counts"]["actions"] > 0),
+                 "on maps or checks while the box was outside the band.",
+                 lambda d: d["counts"]["actions"] > 0 and d["counts"]["temperatures"] > 0),
     "agents": (agents, "Counts of watchdog alarms, messages, refusals, warnings and AI fallbacks.",
                lambda d: d["counts"]["notes"] + d["counts"]["messages"] > 0),
 }
@@ -445,6 +450,9 @@ def analyze_run(state: LabState, run_id: int, brain: str = AI_BRAIN["provider"],
             note(f"analyst fallback: {e}", "warning")
             findings, called = rules_findings(data)
             brain = "rules"
+    if not len(data["t"]):          # a run that stopped before its first temperature row; said whatever the brain wrote
+        findings.insert(0, finding("no temperature data", "There is no temperature data in this run.", None, "",
+                                   {"table": "temperatures", "rows": 0}))
     note(f"analyst ({brain}): {len(findings)} findings from tools {', '.join(called)}")
     state.commit()
     return findings
@@ -693,6 +701,26 @@ if __name__ == "__main__":
     default = analyze_run(state, run_id, "fake")
     assert [f["text"] for f in default] == plain
     print(f"default fake brain (calls every tool, answers with the rules text by id): {len(default)} findings")
+
+    # A run that stopped before its first temperature row: the report says so and is finished, with every brain.
+    short = state.start_run("no_temperatures", 0, {})
+    state.add_map(short, 0.0, "measure", None, 4.0)
+    state.add_map(short, 6.0, "check", 0.98, 1.0)
+    state.add_focus(short, 5.0, 27, 21.5)
+    for t_s, action in [(0.0, "measure_map"), (5.0, "focus"), (6.0, "check_map")]:
+        state.add_action(short, t_s, "map_agent", action, {}, None)
+    with tempfile.TemporaryDirectory() as tmp:
+        for brain in ("rules", "fake"):
+            findings = analyze_and_save(state, short, brain, tmp)
+            assert findings[0]["text"] == "There is no temperature data in this run."
+            assert "- There is no temperature data in this run." in (Path(tmp) / "no_temperatures.md").read_text()
+            assert [f["kind"] for f in state.findings(short)] == [f["kind"] for f in findings]
+            assert not any(f["kind"].startswith(("lab time", "share")) for f in findings)
+        findings = analyze_run(state, short, "fake", [call("temperature", "events", "lab_time"), answer([])])
+        assert [f["kind"] for f in findings] == ["no temperature data"]
+    assert not state.query("SELECT text FROM notes WHERE run_id = ? AND level = 'warning'", (short,))
+    assert not any(f["kind"] == "no temperature data" for f in rules + default)
+    print("a run without temperature rows: 'no temperature data', the report is finished")
 
     # Comparing runs: made-up stored findings, three runs per group, one clear difference.
     cmp = LabState(":memory:")

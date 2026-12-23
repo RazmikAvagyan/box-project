@@ -179,7 +179,9 @@ def main(argv: list[str] | None = None, ask=input) -> int:
         if REAL_BOX["read_only"]:
             print("not started: the box is read-only (set BOX_WRITE=1 in .env to write)")
             return 1
+        from real_lab import device_lock
         from real_lab.lab import RealLab
+        device_lock.start()                      # until the process ends; exit code 1 if another program has the devices
         lab = RealLab(None, "cooler_controller")
         if ask("Start writing to the box? [y/N] ").strip().lower() != "y":
             print("not started")

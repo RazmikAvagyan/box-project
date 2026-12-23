@@ -48,12 +48,14 @@ The recovered map is then tested by focusing light through the sample and under 
   Stale rule (`AGENT_LOOP["use_fresh_level"]`, on by default, for the basic and the full Map agent): the "fresh level" is the median verify check of the last `fresh_n` new maps (until then `BASELINE["check_threshold"]`); the map is stale below `stale_share` × fresh level. If a new map does not verify at least `min_gain` better than the check before it, the agent waits twice as long before the next re-measure (up to `max_backoff_s`, note "map stale but a new map would not be better, backing off <s> s"); a map that helps resets the wait. The predictor skips a check only above this stale limit + margin, and the AI prompt gets the stale limit, fresh level and back-off.
   The `agents.map_agent.loop` self-test compares never / rules / basic / full Map agent with the fixed 0.8 rule and with the fresh level, each with the box PID of today (THERMOSTAT, Kp 200, Ki 4) and with the refined PID from the tuning (`PID_TUNING["refined"]`, Kp 3000, Ki 0.36), passed only as an override (`box_settings`) for those runs.
 - `mcp_server/` — `server.py`, the MCP server of the lab (see "The MCP server" below).
+- `chatbot/` — a local chat page to talk to the lab (see "The chatbot" below): `server.py` (the page's backend), `labs.py` (the simulated and the real lab, the check before a switch), `models.py` (the AI menu), `wording.py` (every text), `page.html`.
 - `real_lab/` — the real box:
   - `lab.py` — `RealLab`, the real box behind the same lab interface: thermometer, status, target and control through the box web API (`BOX_URL`), the room from `ROOM_URL`, the wall clock for `wait`; `measure_map`, `check_map` and `focus` use the real SLM and camera through `hardware.py` (opened on the first optics call, closed with `close()`): N = `slm_macro_grid`² inputs shown with the lab's encoding, M = `out_grid`² outputs (`camera_outputs`: single pixels of one polarization channel, the 0° sub-image `raw[1::2, 1::2]`, every 6th pixel → 8 × 8; each output must be one field, since GGS fits one field per output: on the lab PC single 0° pixels gave check_map 0.82, the four-polarization average 0.37 and a 6 × 6 block mean 0.05), phase ↔ gray with 256 levels (the SLM's LUT; `slm_phase_scale` to test another scale), L = `map_L_ratio` · N patterns (default 8), the simulation's GGS and checks, wall-clock lab times, and each map saved to `results/real_box/maps/`. `focus` measures η without clipping: a focus pixel at 255 is retaken at a shorter shutter (`focus_shutter_divisors`) until it is below `focus_max_count`, the camera's linearity at that shutter is checked once per session (dark-subtracted reference light), and the normal shutter is restored; the clipped η is kept in `last_focus` for comparison (on 2026-11-27 the measured η sat exactly on the clipping limit 255 / mean output). Its self-test uses a stand-in web server on 127.0.0.1 and never contacts the box.
   - `hardware.py` — the real SLM (Meadowlark PCIe 1024 × 1024, SDK build 870, its wrapper DLL through ctypes with argtypes for every function) and camera (Alkeria Celera C5S-MP, a 2 × 2 polarization mosaic, `alkusb3`) as `SLM` and `Camera` context managers (open, show/grab, close; every SDK return checked, `HardwareError` with the SDK's message; always closed: SLM blank and `Delete_SDK`, camera acquisition off). `grab()` gives the raw 96 × 96 mosaic, `grab_intensity()` / `intensity()` the 48 × 48 mean of the four polarizer sub-images; `SLM.temperature()` reads the SLM temperature. The external trigger (`HARDWARE["trigger"]`, off by default) switches the SLM output pulse and the camera's frame-start trigger together. `fake=True`, or any machine that is not Windows, gives fake devices. Settings in `HARDWARE`; based on the lab PC's utils.py and config4.json and Meadowlark's Blink_SDK_example.py. `RealLab` uses it for its map methods.
   - `hardware_test.py` — SLM temperature, then a blank SLM and a phase ramp, one camera frame each; saves raw and intensity frames and their differences (PNG) and the arrays (.npz) in results/real_box/hardware_test/<date_time>/ (`--fake`: the fake devices, saved in results/hardware_test_fake/, not committed).
   - `focus_test.py` — does the real setup focus as the maps promise? Optics only (the box is never touched): grid 4 with `map_L_ratio` 8, 16, 24 and grid 8 with 8, 16 (24 with `--long`); each map: `check_map`, focus at points 0, 27, 63 (unclipped and clipped η), `check_map` again, timings; `--phase-scale 0.95` repeats grid 4 with the SLM phase scaled. Saves results.npz and a plot (η vs N with π/4 N, `check_map` vs `map_L_ratio`) in results/real_box/maps/focus_test/<date_time>/. Lab time, from about 20 ms per frame on the lab PC (2026-11-27) and L + about 450 frames per run: about 2–3 min by default, about 4–5 min with `--long --phase-scale 0.95` (the fake devices on the Mac: 3.4 min with `--phase-scale 0.95`).
   - `drift.py` — stability of the real setup: the reference SLM image (bias grating) every 10 s for 10 min; correlation of each frame to the first, SLM, box and room temperatures (case sensor and probe); box read-only; saves results/real_box/stability/<date_time>.npz (`--fake` for the fake devices). `analysis/drift_runs.py` plots the runs of 2026-11-27.
+  - `device_lock.py` — one program at a time controls the real SLM, camera and box (see "The device lock" below); `lock_test.py` checks it with every such program, each as its own process, with stand-in devices only.
   - `logger.py` — logs (read-only, GET requests only) the EDO thermostat (`/api/status`) every 2 s and the lab room (`biglab`) every 60 s to results/real_box/test_<date>_<time>.csv.
   - `plot_test.py` — plots one logged CSV (box, target, room, probe, cooler power, target changes) as a PNG next to it.
 - `results/` — generated plots and data.
@@ -78,7 +80,12 @@ Install: `pip install -r requirements.txt` (numpy, matplotlib, and LangChain / L
     python -m agents.core.human                     # self-test of the human modes (scripted approvers, in-memory database)
     python -m real_lab.lab                          # self-test of RealLab with a stand-in web server (no network)
     python -m real_lab.hardware                     # self-test of the SLM / camera layer with the fake devices
+    python -m real_lab.device_lock                  # self-test of the device lock (temporary lock file)
+    python -m real_lab.lock_test                    # the lock with every program that controls the devices (stand-ins only)
     python -m mcp_server.server --test              # MCP server self-test: every tool in-process, simulated lab, no network
+    python -m chatbot.server                        # the chat page, http://127.0.0.1:8765/
+    python -m chatbot.server --test                 # chatbot self-test: simulated lab, stand-in devices, scripted model
+    python -m chatbot.labs                          # self-tests of the chatbot's parts, also chatbot.models and chatbot.wording
     python -m agents.team.scenario                  # 2-hour scenario without operator, writes results/scenario/
     python -m agents.team.baseline                  # fixed-rule operator vs. doing nothing, writes results/baseline/ and results/lab_state.sqlite
     python -m agents.core.state                     # self-test of the lab database (temporary file)
@@ -218,6 +225,33 @@ minutes, check it, and tell me how much it went stale." · "Focus on camera poin
 target to 25 °C." (refused, or a warning if it is near the room) · "Which runs are in the lab database? Summarize
 team_pid_3000_0.36." · "What did the Temperature agent tell the Map agent in the team run?" · "What does the
 Scientist report say the agents add, and where not?"
+
+## The chatbot
+
+A chat page in the browser to talk to the lab in plain language: ask for the temperature, the status or past runs, or
+ask for an action ("hold 19.5 for 10 minutes"). Start it and open http://127.0.0.1:8765/ (this computer only):
+
+    python -m chatbot.server
+
+- **Approval:** the AI only proposes an action that changes something; it runs after a click on Approve. Writing
+  "approve" in the chat approves nothing. It uses the MCP server's tools through `SafeLab`, with the same limits.
+- **AI model:** chosen in the page's menu (Gemini or Claude, the keys in `.env`). Without a key the page takes simple
+  keyword commands.
+- **Simulated and Real lab:** the page always starts with the simulated lab. Only the switch on the page changes the
+  lab, never the AI: it first checks the box and the devices (read only), then asks for confirmation. Each switch
+  starts a new session. If a real device is lost, the page says so and never shows simulated values instead. The laser is
+  switched by hand. **The Real lab has not been tested on real devices yet**, only with stand-ins.
+- Settings: `CHATBOT` in config.py. Actions are logged in `results/chatbot/actions.jsonl`.
+
+## The device lock
+
+Only one program at a time may control the real SLM, camera and box. Every program that does (`real_run`, the cooler
+controller, the MCP server and the chatbot with the real lab, `drift`, `focus_test`, `hardware_test`, `box_check`)
+takes the lock (`real_lab/device_lock.py`) first; if another one has it, it stops before touching a device and says which
+program has it and since when. The operating system frees the lock when a program ends, also after a crash.
+Simulations, fake devices and read-only programs (`logger`) are not blocked. The lock covers one user on one computer
+and does not see other lab software (Blink): close that first, or add its program name to
+`DEVICE_LOCK["other_programs"]` in config.py, which the chatbot checks before it switches to the Real lab.
 
 ## Settings for the plots and the sample
 

@@ -25,6 +25,7 @@ The self-test uses a stand-in web server on 127.0.0.1; it never contacts the box
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -40,7 +41,7 @@ from agents.core.safe_lab import duty_outside, pid_outside
 from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
-from real_lab import hardware
+from real_lab import device_lock, hardware
 from real_lab.logger import SSL_CONTEXT, read_room
 
 
@@ -66,6 +67,8 @@ class BoxReader:
         """get: () -> box JSON (raises LabError, OSError or ValueError on failure); warn: (text) -> None."""
         self.get, self.max_misses, self.warn = get, max_misses, warn
         self.last, self.misses = None, 0
+        self.last_t, self.fresh = None, True       # when last was read (monotonic s); did the last read() get an answer
+        self.seen, self.seen_t = None, None        # the newest good JSON of read() or peek(), and when
 
     def read(self) -> tuple[dict, bool]:
         """(box JSON, fresh); fresh False: the last good JSON, reused after a miss."""
@@ -76,13 +79,37 @@ class BoxReader:
                 box = self.get()
         except (LabError, OSError, ValueError) as error:
             self.misses += 1
+            self.fresh = False
             if self.last is None or self.misses >= self.max_misses:
                 raise LabError((f"box read failed (no good reading yet): {error}" if self.last is None else
                                 f"box read missed {self.misses} times in a row (max_box_misses): {error}")) from error
             self.warn(f"box read missed ({self.misses} in a row): {error}")
             return self.last, False
-        self.last, self.misses = box, 0
+        self.last, self.misses, self.fresh = box, 0, True
+        self.last_t = self.seen_t = time.monotonic()
+        self.seen = box
         return box, True
+
+    def peek(self) -> tuple[dict | None, float | None, str | None]:
+        """One quiet GET for a status panel that polls: no retry, no miss counted, no warning, last unchanged, so a
+        running hold or agent does not notice it. Returns (newest good JSON or None, its age in s or None, error text
+        or None = live)."""
+        error = None
+        try:
+            box = self.get()
+            if not isinstance(box, dict):
+                raise ValueError(f"the box answered {type(box).__name__}, not a status")
+            self.seen, self.seen_t = box, time.monotonic()
+        except (LabError, OSError, ValueError) as failure:
+            error = str(failure)
+        return self.seen, None if self.seen is None else time.monotonic() - self.seen_t, error
+
+
+def finite(value) -> float | None:
+    """value as a float, None if it is no finite number (null, NaN, infinite, text)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
 
 
 class RealLab(Lab):
@@ -106,6 +133,7 @@ class RealLab(Lab):
         self.n_points = self.M                     # camera points for focus (SafeLab checks the range)
         self.fake_hardware, self.maps_dir = fake_hardware, maps_dir
         self._slm = self._camera = None            # opened on the first optics call
+        self._held = None                          # the device lock (take_devices), until close()
         self.rng = np.random.default_rng(self.hw["pattern_seed"])
         self.ggs_rng = np.random.default_rng(self.hw["ggs_seed"])
         self.X_est = self.map_time = self.last_check = self.last_eta = self._background = None
@@ -211,14 +239,43 @@ class RealLab(Lab):
         self._log("get_status")
         return status
 
+    def read_status(self) -> dict:
+        """The status for a panel that polls (BoxReader.peek: never counts as a miss, no note, no log line): the keys of
+        get_status, with None for a value that is no finite number or was never read, plus "reading_age_s" (None: never
+        a good reading) and "reading_error" (None: the box answered just now; else the values are the last good ones)."""
+        box, age, error = self._box_reader.peek()
+        box = box or {}
+        return {"time_s": self.clock, "kalman": finite(box.get("filtered")), "target": finite(box.get("target")),
+                "control": box.get("control"), "manual": box.get("manual"), "duty": finite(box.get("duty")),
+                "map_age_s": None if self.map_time is None else self.clock - self.map_time,
+                "last_check": self.last_check, "last_eta": self.last_eta, "reading_age_s": age, "reading_error": error}
+
+    def reading_age_s(self) -> float | None:
+        """Age in s of the reading the last box read returned, if it was an old one, reused after a miss; None if live."""
+        reader = self._box_reader
+        return None if reader.fresh or reader.last_t is None else time.monotonic() - reader.last_t
+
+    def info(self) -> dict:
+        """optics_fake: the open SLM is the fake one, or (not open yet) would be on this machine; box_read_only: BOX_WRITE
+        is not 1."""
+        fake = hardware.use_fake(self.fake_hardware) if self._slm is None else isinstance(self._slm, hardware.FakeSLM)
+        return {"optics_fake": fake, "box_read_only": bool(self.s["read_only"])}
+
     def _post_target(self, T: float) -> None:
         """POST {"target": T} to target_path."""
         self._request(urljoin(self.box_url, self.s["target_path"]), {"target": T})
 
+    def take_devices(self) -> None:
+        """Take the device lock until close(); device_lock.DevicesInUse if another program controls the real devices."""
+        self._held = self._held or device_lock.acquire()
+
     def _writable(self, what: str) -> None:
-        """ReadOnlyError if the box is read-only (REAL_BOX read_only: BOX_WRITE is not 1 in .env)."""
+        """ReadOnlyError if the box is read-only (REAL_BOX read_only: BOX_WRITE is not 1 in .env); a write to a real box
+        needs the device lock."""
         if self.s["read_only"]:
             raise ReadOnlyError(f"{what} refused: box is read-only (BOX_WRITE=1 not set in .env, REAL_BOX read_only)")
+        if device_lock.real_box(self.box_url):
+            self.take_devices()
 
     def set_target(self, T: float) -> None:
         """New box target in C (POST to target_path); remembered for set_control(True). Refused if read-only."""
@@ -292,7 +349,7 @@ class RealLab(Lab):
         self._log(f"hardware open ({'fake' if fake else 'real'} SLM and camera)")
 
     def close(self) -> None:
-        """Close the camera and the SLM (SLM blank, then off); safe to call twice."""
+        """Close the camera and the SLM (SLM blank, then off) and free the device lock; safe to call twice."""
         try:
             if self._camera is not None:
                 self._camera.close()
@@ -300,6 +357,9 @@ class RealLab(Lab):
             if self._slm is not None:
                 self._slm.close()
             self._slm = self._camera = None
+            if self._held is not None:
+                self._held.release()
+                self._held = None
 
     def __enter__(self):
         return self
@@ -665,10 +725,27 @@ if __name__ == "__main__":
     assert state.query("SELECT text FROM notes WHERE text LIKE '%room temperature unknown%'")
     server.shutdown()
     server.server_close()
+    # The panel's quiet read: the last good values marked old, no miss counted, no note, no log line.
+    notes_before = state.query("SELECT COUNT(*) AS n FROM notes")[0]["n"]
+    log_before, misses_before = len(lab.get_log()), lab._box_reader.misses
+    assert lab.reading_age_s() is None, "the last read was live"
+    for _ in range(2 * REAL_BOX["max_box_misses"]):
+        quiet = lab.read_status()
+    print(f"box down, quiet status: {quiet['kalman']} C, {quiet['reading_age_s']:.1f} s old ({quiet['reading_error']})")
+    assert quiet["target"] == near_room and quiet["reading_age_s"] > 0 and quiet["reading_error"]
+    assert lab._box_reader.misses == misses_before and len(lab.get_log()) == log_before
+    assert state.query("SELECT COUNT(*) AS n FROM notes")[0]["n"] == notes_before
+    never = RealLab(None, box_url=f"{base}/api/status", room_url="").read_status()
+    assert never["kalman"] is None and never["reading_age_s"] is None and never["reading_error"]
+    assert [finite(v) for v in (None, float("nan"), float("inf"), "20", True, 412)] == [None] * 5 + [412.0]
+    assert lab.info() == {"optics_fake": hardware.use_fake(None), "box_read_only": False}
+    assert read_only.info()["box_read_only"] and RealLab(None, box_url=base, fake_hardware=True).info()["optics_fake"]
+
     stale = 0
     try:
         while True:
             assert lab.get_temperature()["target"] == near_room, "the last good reading"
+            assert lab.reading_age_s() > 0, "a reused reading has an age"
             stale += 1
     except LabError as error:
         print(f"box down: {stale} reused readings, then LabError ({error})")

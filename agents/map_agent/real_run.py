@@ -51,7 +51,7 @@ from agents.reporting import data_analyst, scientist
 from analysis import plots
 from config import REAL_AGENT_RUN as SETTINGS
 from config import HARDWARE, REAL_BOX, STATE
-from real_lab import stand_in
+from real_lab import device_lock, hardware, stand_in
 from real_lab.hardware import FakeSLM
 from real_lab.lab import RealLab
 
@@ -331,6 +331,9 @@ if __name__ == "__main__":
                         help="start check tolerance (C)")
     parser.add_argument("--yes", action="store_true", help="no y/N question on a start check warning")
     args = parser.parse_args()
+    # Real optics or a writable real box: only if no other program has the devices (before anything is opened or written).
+    device_lock.start(not args.fake and device_lock.controls(hardware.use_fake(SETTINGS["fake_hardware"]), REAL_BOX["url"],
+                                                             REAL_BOX["read_only"]))
     _, stopped_by = run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"],
                         map_L_ratio=args.map_L_ratio, phase_scale=args.phase_scale, label=args.label,
                         expect_box_C=args.expect_box_C, expect_slm_C=args.expect_slm_C,

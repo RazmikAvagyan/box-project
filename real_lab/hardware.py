@@ -33,6 +33,7 @@ import numpy as np
 
 from agents.core.lab_api import LabError
 from config import HARDWARE as SETTINGS
+from real_lab import device_lock
 
 
 class HardwareError(LabError):
@@ -67,6 +68,7 @@ class RealSLM:
 
     def __init__(self, s: dict = SETTINGS):
         self.s, self.lib, self.board, self.shape, self._dll_dir = s, None, s["slm_board"], None, None
+        self._held = None                                         # the device lock while the SLM is open
 
     def __enter__(self):
         return self.open()
@@ -90,6 +92,15 @@ class RealSLM:
             raise self._fail(f"{what} (returned {result})")
 
     def open(self) -> "RealSLM":
+        """Take the device lock (device_lock.DevicesInUse if another program has it), then _open()."""
+        self._held = self._held or device_lock.acquire()
+        try:
+            return self._open()
+        except BaseException:
+            self._shut_down()
+            raise
+
+    def _open(self) -> "RealSLM":
         """Load the DLL (its folder on the DLL search path), create the SDK, check the board, size and 8-bit depth,
         set wait-for-trigger off, flip-immediate and the output pulse (HARDWARE trigger), and load the LUT. Anything
         that fails after Create_SDK calls Delete_SDK before the error is raised."""
@@ -149,13 +160,16 @@ class RealSLM:
         return float(self.lib.Read_SLM_temperature(self.board))
 
     def _shut_down(self) -> None:
-        """Delete_SDK and release the DLL folder (safe to call twice)."""
+        """Delete_SDK, release the DLL folder, then the device lock (safe to call twice)."""
         if self.lib is not None:
             self.lib.Delete_SDK()
             self.lib = None
         if self._dll_dir is not None:
             self._dll_dir.close()
             self._dll_dir = None
+        if self._held is not None:
+            self._held.release()
+            self._held = None
 
     def close(self) -> None:
         """Blank image, then Delete_SDK (safe to call twice)."""
@@ -211,6 +225,7 @@ class RealCamera:
     def __init__(self, s: dict = SETTINGS):
         self.s, self.cam, self.shape = s, None, (s["image_size_y"], s["image_size_x"])
         self.shutter = s["shutter"]                               # the exposure now (set_shutter changes it)
+        self._held = None                                         # the device lock while the camera is open
 
     def __enter__(self):
         return self.open()
@@ -219,6 +234,15 @@ class RealCamera:
         self.close()
 
     def open(self) -> "RealCamera":
+        """Take the device lock (device_lock.DevicesInUse if another program has it), then _open()."""
+        self._held = self._held or device_lock.acquire()
+        try:
+            return self._open()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self) -> "RealCamera":
         """Open the camera in the order of the lab's working open_camera() (tm_engineering utils.py): camera index before
         and after init, acquire off; video mode and window size BEFORE the window start (start + size may not exceed the
         sensor); ADC resolution and gain; the frame start trigger (debounce on its input port); colour coding and
@@ -304,12 +328,15 @@ class RealCamera:
         self.shutter = int(shutter)
 
     def close(self) -> None:
-        """Stop acquiring (safe to call twice)."""
-        if self.cam is not None:
-            try:
+        """Stop acquiring, then release the device lock (safe to call twice)."""
+        try:
+            if self.cam is not None:
                 self.cam.acquire = False
-            finally:
-                self.cam = None
+        finally:
+            self.cam = None
+            if self._held is not None:
+                self._held.release()
+                self._held = None
 
 
 class FakeCamera:
@@ -432,7 +459,12 @@ def Camera(fake: bool | None = None, slm=None, s: dict = SETTINGS):
 
 
 if __name__ == "__main__":
+    import tempfile
     import types
+    from pathlib import Path
+
+    lock_dir = tempfile.TemporaryDirectory()                      # the stand-in devices never take the real lock
+    device_lock.FILE = Path(lock_dir.name) / "devices.lock"
 
     # 1. The fake devices (any machine): shapes, the intensity of the mosaic, checks, closing.
     # slm_frame: shape, the bias grating on even columns, the gap mask, the uint8 wrap.

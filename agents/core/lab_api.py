@@ -59,6 +59,23 @@ class Lab(ABC):
         """All log lines so far, like 't=1200s check_map 0.871'."""
         return list(self.log)
 
+    def read_status(self) -> dict:
+        """get_status() without its "get_status" log line (a status panel that polls; nothing else changes)."""
+        status = self.get_status()
+        if self.log and self.log[-1] == f"t={self.clock:.0f}s get_status":
+            self.log.pop()
+        return status
+
+    def reading_age_s(self) -> float | None:
+        """None if the last get_temperature / get_status gave a live reading; else (a real lab that reused its last good
+        reading after a missed one) the age of that reading in s."""
+        return None
+
+    def info(self) -> dict:
+        """What is real: {"optics_fake": a fake SLM and camera stand in for the real ones, "box_read_only": the box
+        takes no writes}. Both False on the simulated lab (all of it is simulated)."""
+        return {"optics_fake": False, "box_read_only": False}
+
     def truth(self) -> dict | None:
         """{"T_true": true box temperature in C} for plots only; None when nobody knows it (a real lab)."""
         return None
