@@ -276,8 +276,7 @@ class Chatbot:
                     return self._not_switched(lab, missing)
                 if not confirmed:
                     note = wording.READ_ONLY_NOTE if REAL_BOX["read_only"] else ""
-                    ask = wording.ASK_REAL + ("" if DEVICE_LOCK["other_programs"] else wording.CLOSE_OTHERS)
-                    return {"changed": False, "ask": ask, "note": note}, 200
+                    return {"changed": False, "ask": wording.ASK_REAL, "note": note}, 200
             self._switching = True                  # from here no proposal can be approved
             why = self._busy_reason()               # one may have been approved during the check
             if why:
@@ -1919,12 +1918,13 @@ def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
         assert status()["status"]["map_age_s"] is not None and status()["status"]["last_eta"] is not None
 
         # Found: only the question; then an action, a queued one and a hold stand in the way.
+        names, DEVICE_LOCK["other_programs"] = DEVICE_LOCK["other_programs"], {}
         r = go("real")
         print(f"asked: {r['ask']}")
         assert r["ask"] == ("Switch to the REAL lab? Approved actions will move real devices. Close Blink and any other lab "
                             "software first.") and not r["changed"]
-        names, DEVICE_LOCK["other_programs"] = DEVICE_LOCK["other_programs"], ["no-such-program-xyz"]
-        assert go("real")["ask"] == wording.ASK_REAL, "with names in config.py they are looked for instead"
+        DEVICE_LOCK["other_programs"] = {"other": "no-such-program-xyz"}
+        assert go("real")["ask"] == r["ask"], "the same question with names in config.py"
         DEVICE_LOCK["other_programs"] = names
         assert status()["lab"] == "sim" and untouched() and bot.pending, "the question changes nothing"
         inside, leave = threading.Event(), threading.Event()

@@ -249,9 +249,15 @@ Only one program at a time may control the real SLM, camera and box. Every progr
 controller, the MCP server and the chatbot with the real lab, `drift`, `focus_test`, `hardware_test`, `box_check`)
 takes the lock (`real_lab/device_lock.py`) first; if another one has it, it stops before touching a device and says which
 program has it and since when. The operating system frees the lock when a program ends, also after a crash.
-Simulations, fake devices and read-only programs (`logger`) are not blocked. The lock covers one user on one computer
-and does not see other lab software (Blink): close that first, or add its program name to
-`DEVICE_LOCK["other_programs"]` in config.py, which the chatbot checks before it switches to the Real lab.
+Simulations, fake devices and read-only programs (`logger`) are not blocked. The lock covers one user on one computer.
+
+Other lab software (Blink, tm_engineering) does not use this lock. Before the chatbot switches to the Real lab, it looks
+for these programs in Windows' list of running programs and refuses the switch if it finds one. They are listed in
+`DEVICE_LOCK["other_programs"]` in config.py, a dictionary: the name shown on the page -> a regular expression (a search
+pattern, upper or lower case) for one line `<program name> | <command line>`. **The Blink and tm_engineering patterns
+have not been checked on the lab PC yet.** The check cannot find everything: `python main.py` started inside the
+tm_engineering folder has no folder name in its command line. So the page always asks you to close Blink and any other
+lab software first.
 
 ## Settings for the plots and the sample
 

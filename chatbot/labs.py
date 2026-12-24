@@ -53,13 +53,13 @@ def used_by(programs=running_programs) -> str | None:
     if holder is not None:
         return device_lock.in_use_text(holder)
     names = DEVICE_LOCK["other_programs"]
-    if not names:                                  # the page's question asks to close them instead
+    if not names:                                  # nothing to look for
         return None
     try:
         found = programs()
     except (OSError, subprocess.SubprocessError):
         return "the list of running programs can't be read, so other lab software can't be ruled out"
-    running = [n for n in names if any(n.lower() in line.lower() for line in found)]
+    running = [n for n, pattern in names.items() if any(re.search(pattern, line, re.IGNORECASE) for line in found)]
     return f"{' and '.join(running)} {'are' if len(running) > 1 else 'is'} running. Close {'them' if len(running) > 1 else 'it'} first" if running else None
 
 
@@ -145,17 +145,47 @@ if __name__ == "__main__":
             ("win32", lambda: both, lambda: {"camera": True, "SLM": False}, ["the software of the SLM is not installed on this computer"])]:
         assert optics_problems(platform, devices, software) == expected, (expected, optics_problems(platform, devices, software))
     assert "can't be checked" in optics_problems("win32", broken, yes)[0]
+    # The names Windows gives the devices of the lab PC: each is found by its own pattern only.
+    for name, device in [("Celera C5S-MP Master SuperSpeed Camera", "camera"), ("Celera C5S-MP Slave SuperSpeed Camera", "camera"),
+                         ("Meadowlark Device (SLMP1024)", "SLM")]:
+        assert [n for n, p in SETTINGS["device_names"].items() if re.search(p, name, re.IGNORECASE)] == [device], name
     # Other lab software: only looked for when its names are in config.py.
     import tempfile
     from pathlib import Path
     running, names = ["C:\\Blink Plus\\BlinkPlus.exe | x", "python.exe | python tm_engineering\\main.py"], DEVICE_LOCK["other_programs"]
     with tempfile.TemporaryDirectory() as tmp:
         device_lock.FILE = Path(tmp) / "devices.lock"
-        for given, programs, expected in [([], broken, None), (["blink"], lambda: running, "blink is running. Close it first"),
-                                          (["Blink", "tm_engineering"], lambda: running, "Blink and tm_engineering are running. Close them first"),
-                                          (["other"], lambda: running, None)]:
+        for given, programs, expected in [({}, broken, None), ({"blink": "blink"}, lambda: running, "blink is running. Close it first"),
+                                          (names, lambda: running, "Blink and tm_engineering are running. Close them first"),
+                                          ({"other": "other"}, lambda: running, None)]:
             DEVICE_LOCK["other_programs"] = given
             assert used_by(programs) == expected, used_by(programs)
         assert "can't be read" in used_by(broken) and running_programs()
         DEVICE_LOCK["other_programs"] = names
+        # The names in config.py: the lab's programs are found, a browser or an editor with the same words is not.
+        python, project = "C:\\Python312\\python.exe", "C:\\Users\\lab\\Desktop\\tm_engineering"
+        chrome, code = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft VS Code\\Code.exe"
+        meadowlark = "C:\\Program Files\\Meadowlark Optics\\Blink Plus"
+        for line, expected in [
+                ("Blink.exe | ", "Blink"),                       # Windows hides the command line of an administrator's program
+                ("BlinkPlus.exe | \"D:\\SLM\\BlinkPlus.exe\"", "Blink"),
+                (f"SLMControl.exe | \"{meadowlark}\\SLMControl.exe\" -x", "Blink"),
+                (f"SLMControl.exe | {meadowlark}\\SLMControl.exe", "Blink"),
+                (f"python.exe | {python} {project}\\main.py", "tm_engineering"),
+                (f"python.exe | \"{python}\" -u \"{project}\\scans\\run 1.py\" --n 3", "tm_engineering"),
+                (f"pythonw.exe | \"{project}\\.venv\\Scripts\\pythonw.exe\" {project}/gui.pyw", "tm_engineering"),
+                (f"python.exe | {python} c:\\debugpy\\launcher 5000 -- {project}\\main.py", "tm_engineering"),
+                (f"chrome.exe | \"{chrome}\" --type=renderer --enable-blink-features=X --blink-settings=y=1", None),
+                ("msedge.exe | \"C:\\Edge\\msedge.exe\" --type=renderer --blink-settings=y=1", None),
+                (f"Code.exe | \"{code}\" --type=renderer --enable-blink-features=X", None),
+                ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --blink-settings=y=1", None),    # a Mac: no name first
+                ("AnyDesk.exe | \"C:\\AnyDesk\\AnyDesk.exe\" --enable-blink-features=X --blink-settings=y=1", None),
+                (f"Code.exe | \"{code}\" {project}", None),
+                (f"Code.exe | \"{code}\" \"{project}\\main.py\"", None),
+                (f"pycharm64.exe | C:\\PyCharm\\pycharm64.exe {project}\\main.py", None),
+                (f"explorer.exe | C:\\Windows\\explorer.exe {project}", None),
+                (f"explorer.exe | C:\\Windows\\explorer.exe {meadowlark}\\", None),
+                (f"python.exe | {project}\\.venv\\Scripts\\python.exe c:\\.vscode\\extensions\\lsp_server.py", None),
+                (f"python.exe | {project}\\.venv\\Scripts\\python.exe -m chatbot.server", None)]:
+            assert used_by(lambda: [line]) == (expected and f"{expected} is running. Close it first"), (line, used_by(lambda: [line]))
     print("labs.py self-test passed")

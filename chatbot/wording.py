@@ -32,8 +32,8 @@ AI_PROBLEMS = {"timeout": "You can't use {name} right now: {company} didn't answ
                "offline": "{name} can't be reached. Is there an internet connection?",
                "busy": "{name} doesn't work right now.", "other": "{name} doesn't work right now."}
 NO_MODEL = "keyword commands"
-ASK_REAL = "Switch to the REAL lab? Approved actions will move real devices."
-CLOSE_OTHERS = " Close Blink and any other lab software first."      # while DEVICE_LOCK other_programs is empty
+# Always asks to close them: a program started with "python main.py" can't be recognised by DEVICE_LOCK other_programs.
+ASK_REAL = "Switch to the REAL lab? Approved actions will move real devices. Close Blink and any other lab software first."
 READ_ONLY_NOTE = "The box is read-only now (BOX_WRITE in .env), so box actions will be refused."
 USE_SWITCH = "I can't switch the lab. Please use the switch at the top of the page."
 SWITCHING = "The lab is being switched. Please wait a moment."

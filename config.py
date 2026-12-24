@@ -349,9 +349,16 @@ DEVICE_LOCK = {
     "file": os.environ.get("DEVICE_LOCK_FILE") or os.path.expanduser("~/.box_lab_devices.lock"),   # the variable: tests only
     "wait_s": 0.5,                 # s, a program waits this long for the lock before it stops [estimate]
     "retry_s": 0.05,               # s, between two tries [estimate]
-    # Other lab software that uses the devices (Blink, tm_engineering): parts of the program's name or command line, any
-    # case. While one of them runs, the chatbot refuses the real lab. Empty: the chatbot asks to close them instead.
-    "other_programs": [],          # TODO: the names from the lab PC
+    # Other lab software that uses the devices: the name the page shows and a regular expression, any case, for one line
+    # "<program name> | <command line>" of Windows' list of running programs. While one of them runs, the chatbot refuses
+    # the real lab. [estimate: check the names once on the lab PC]
+    "other_programs": {
+        # "blink" in the program's name (not in the command line: Chrome and VS Code have --blink-settings=... there), or
+        # the program itself, not a file it opened, in a "Meadowlark Optics" folder
+        "Blink": r'^[^|]*blink[^|]*\.exe \||\| "?[a-z]:(?:(?!\.exe)[^"])*meadowlark optics[\\/]',
+        # Python with a .py file in a tm_engineering folder (not an editor, nor only its python.exe there)
+        "tm_engineering": r'^pyw?(?:thon[\w.]*)?\.exe \| .*tm_engineering[\\/](?:(?!\.exe)[^"])*\.pyw?\b',
+    },
     "program_list_timeout_s": 20,  # s, reading the list of running programs [estimate]
 }
 
