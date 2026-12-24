@@ -69,6 +69,7 @@ class BoxReader:
         self.last, self.misses = None, 0
         self.last_t, self.fresh = None, True       # when last was read (monotonic s); did the last read() get an answer
         self.seen, self.seen_t = None, None        # the newest good JSON of read() or peek(), and when
+        self.missed_total, self.longest_gap_s = 0, 0.0   # all misses; longest time without a good read() around misses
 
     def read(self) -> tuple[dict, bool]:
         """(box JSON, fresh); fresh False: the last good JSON, reused after a miss."""
@@ -79,16 +80,25 @@ class BoxReader:
                 box = self.get()
         except (LabError, OSError, ValueError) as error:
             self.misses += 1
+            self.missed_total += 1
             self.fresh = False
+            self._update_gap()
             if self.last is None or self.misses >= self.max_misses:
                 raise LabError((f"box read failed (no good reading yet): {error}" if self.last is None else
                                 f"box read missed {self.misses} times in a row (max_box_misses): {error}")) from error
             self.warn(f"box read missed ({self.misses} in a row): {error}")
             return self.last, False
+        if self.misses:
+            self._update_gap()
         self.last, self.misses, self.fresh = box, 0, True
         self.last_t = self.seen_t = time.monotonic()
         self.seen = box
         return box, True
+
+    def _update_gap(self) -> None:
+        """longest_gap_s with the time since the last good reading (none yet: unchanged)."""
+        if self.last_t is not None:
+            self.longest_gap_s = max(self.longest_gap_s, time.monotonic() - self.last_t)
 
     def peek(self) -> tuple[dict | None, float | None, str | None]:
         """One quiet GET for a status panel that polls: no retry, no miss counted, no warning, last unchanged, so a
@@ -145,6 +155,7 @@ class RealLab(Lab):
         self.state = state
         self.run_id = None if state is None else state.start_run(run_name, 0, {"box_url": "BOX_URL from .env"})
         self.last_row_t = -float("inf")
+        self.temperature_age_s = None              # reading_age_s of the last get_temperature (later reads don't change it)
         self.target = None                         # the last target set (restored by set_control(True))
         self._box_reader = BoxReader(lambda: self._request(self.box_url), self.s["max_box_misses"],
                                      lambda text: self.note(text, level="warning"))
@@ -224,6 +235,7 @@ class RealLab(Lab):
     def get_temperature(self) -> dict:
         """Box filtered (as "kalman"), raw and target, and the room temperature (None if unknown), in C."""
         box = self._box()
+        self.temperature_age_s = self.reading_age_s()
         reading = {"kalman": float(box["filtered"]), "raw": float(box["temperature"]), "target": float(box["target"]),
                    "room": self.room()}
         self._log(f"get_temperature kalman {reading['kalman']:.3f} raw {reading['raw']:.3f}")
@@ -715,6 +727,16 @@ if __name__ == "__main__":
           f"{flaky_rows} thermometer rows in the wait, reader misses now {flaky_lab._box_reader.misses}")
     assert flaky["timeouts"] == 0 and len(missed) == 3 and "box read missed (3 in a row)" in missed[-1]
     assert flaky_lab._box_reader.misses == 0, "a good read resets the count"
+    total, gap = flaky_lab._box_reader.missed_total, flaky_lab._box_reader.longest_gap_s
+    print(f"missed in total {total}, longest gap {gap:.1f} s")
+    assert total == 3 and 3 * 2 * 0.2 < gap < 6.0, "the total stays; the gap lasts until the next good read"
+    # The temperature's age stays that of its own read, also when the next status read is live again.
+    flaky["timeouts"] = 2
+    flaky_lab.get_temperature()
+    flaky_lab.get_status()
+    assert flaky_lab.temperature_age_s > 0 and flaky_lab.reading_age_s() is None
+    flaky_lab.get_temperature()
+    assert flaky_lab.temperature_age_s is None and flaky_lab._box_reader.missed_total == 4
     assert flaky_rows == gets - 6, "one row per good read, none for the missed ones"
 
     # Room unknown: the target vs room check is skipped with a note. Box down: the last good reading with a warning,

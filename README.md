@@ -254,10 +254,11 @@ Simulations, fake devices and read-only programs (`logger`) are not blocked. The
 Other lab software (Blink, tm_engineering) does not use this lock. Before the chatbot switches to the Real lab, it looks
 for these programs in Windows' list of running programs and refuses the switch if it finds one. They are listed in
 `DEVICE_LOCK["other_programs"]` in config.py, a dictionary: the name shown on the page -> a regular expression (a search
-pattern, upper or lower case) for one line `<program name> | <command line>`. **The Blink and tm_engineering patterns
-have not been checked on the lab PC yet.** The check cannot find everything: `python main.py` started inside the
-tm_engineering folder has no folder name in its command line. So the page always asks you to close Blink and any other
-lab software first.
+pattern, upper or lower case) for one line `<program name> | <command line>`. The names were checked on the lab PC on
+2026-12-24: Blink is `BlinkPlus.exe` in `C:\Program Files\Meadowlark Optics\Blink OverDrive Plus`, and the pattern finds
+it. tm_engineering is a folder of scripts and notebooks, not one program: a script started with its full path is found,
+**a notebook is not**, and neither is `python main.py` started inside the folder (no folder name in its command line). So
+the page always asks you to close Blink and any other lab software first.
 
 ## The laser
 

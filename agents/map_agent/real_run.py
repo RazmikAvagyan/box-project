@@ -19,6 +19,10 @@ Afterwards: the data analyst (same brain) on the run, the Scientist's review (sa
 with the maps and checks, the checks, the temperatures), in results/real_box/agent_runs/<run name>/ (fake devices:
 results/hardware_test_fake/agent_runs/), with steps.csv and usage.json (AI calls and tokens of the Map agent's brain).
 
+A missed box read reuses the last good value: the step's line then says "(old, N s)" after the box temperature,
+steps.csv has the reading's age in box_age_s (0 = live; runs before 2026-12-24 have no such column), and summary.json
+and the text at the end give the missed reads (box_reads_missed) and the longest gap (box_longest_gap_s).
+
 python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
 python -m agents.map_agent.real_run --brain rules          the rules baseline
 python -m agents.map_agent.real_run --brain rules --label box_open --expect_box_C 22.4   named run with a start check
@@ -57,10 +61,11 @@ from real_lab.lab import RealLab
 
 
 def step_line(step: dict) -> str:
-    """One printed line per step."""
+    """One printed line per step; an old box reading (box_age_s > 0) is marked with its age."""
     fmt = lambda v, f: "-" if v is None or (isinstance(v, float) and np.isnan(v)) else format(v, f)
+    old = f" (old, {step['box_age_s']:.0f} s)" if step["box_age_s"] else ""
     return (f"t {step['t_s']:6.0f} s  eta {step['eta']:6.1f}  check {fmt(step['last_check'], '.3f')}  map age "
-            f"{fmt(step['map_age_s'], '.0f')} s  SLM {fmt(step['slm_C'], '.2f')} C  box {fmt(step['box_C'], '.2f')} C  "
+            f"{fmt(step['map_age_s'], '.0f')} s  SLM {fmt(step['slm_C'], '.2f')} C  box {fmt(step['box_C'], '.2f')} C{old}  "
             f"room {fmt(step['room_C'], '.2f')} C  agent: {step['action']}")
 
 
@@ -149,6 +154,7 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             if lab.clock < k * s["step_s"]:
                 lab.wait(k * s["step_s"] - lab.clock)
             task.on_step()
+            box_age_s = lab.temperature_age_s or 0.0     # of this step's reading: the loop below reads the box again
             reason = task.due(task.alarms(), [])
             if reason:
                 task.run_loop(reason)
@@ -160,7 +166,8 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             status = lab.get_status()
             step = {"t_s": task.step["t_step"], "eta": task.step["eta"], "last_check": status["last_check"],
                     "map_age_s": status["map_age_s"], "slm_C": lab.slm_temperature(),
-                    "box_C": task.step["reading"]["kalman"], "room_C": task.step["reading"]["room"], "action": action}
+                    "box_C": task.step["reading"]["kalman"], "room_C": task.step["reading"]["room"], "action": action,
+                    "box_age_s": box_age_s}
             steps.append(step)
             lab.note(f"step: eta {step['eta']:.2f}, SLM {step['slm_C']:.2f} C, box {step['box_C']:.2f} C, room "
                      + ("-" if step["room_C"] is None else f"{step['room_C']:.2f}") + " C")
@@ -205,6 +212,7 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
                             (lab.run_id,))[0]["n"]
     eta = np.array([st["eta"] for st in steps]) if steps else np.array([np.nan])
     checks = [m["correlation"] for m in maps if m["kind"] == "check"]
+    missed, gap_s = lab._box_reader.missed_total, lab._box_reader.longest_gap_s
     summary = {"run_name": run_name, "brain": brain, "devices": kind, "stopped_by": stopped_by, "duration_s": float(steps[-1]["t_s"]) if steps
                else 0.0, "planned_duration_s": duration_s, "steps": len(steps), "N": lab.N, "mean_eta": float(np.nanmean(eta)),
                "first_eta": float(eta[0]), "last_eta": float(eta[-1]), "maps": sum(m["kind"] == "measure" for m in maps),
@@ -216,11 +224,13 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
                "map_time_share_pct": 100 * float(sum(m["duration_s"] for m in maps)) / float(steps[-1]["t_s"])
                if steps else float("nan"),
                "ai_errors": usage["errors"], "input_tokens": usage["input_tokens"],
-               "output_tokens": usage["output_tokens"], "fallbacks": fallbacks, **(run_settings or {})}
+               "output_tokens": usage["output_tokens"], "fallbacks": fallbacks, "box_reads_missed": missed,
+               "box_longest_gap_s": gap_s, **(run_settings or {})}
     (out / "usage.json").write_text(json.dumps({"map_agent_brain": brain, **usage}, indent=2))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"\nAI calls of the Map agent's brain: {usage['calls']} ({usage['errors']} failed), tokens in "
           f"{usage['input_tokens']}, out {usage['output_tokens']}; {fallbacks} loops fell back to the rules")
+    print(f"missed box readings: {missed}" + (f", longest gap {gap_s:.0f} s without a good reading" if missed else ""))
     if not steps:                                         # stopped before the first step: nothing to analyse
         print(f"no step was recorded (stopped before the first focus photo); saved {out / 'summary.json'}")
         return out
@@ -249,14 +259,14 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
 
 
 def self_test() -> None:
-    """The stand-in box goes down (closes every status request) mid-run: the run stops with LabError after
-    max_box_misses missed reads, and steps.csv, summary.json (stopped_by "error: ...") and the plot are still saved;
+    """The stand-in box is down (closes every status request) for the 2nd step's reading, which is marked old, then
+    back; after the 3rd step's reading it goes down for good: the run stops with LabError after
+    max_box_misses missed reads, both outages are counted, and steps.csv, summary.json (stopped_by "error: ...") and the plot are still saved;
     the run has a label (in the folder name and summary.json) and a start check that passes. The start check warns on
     a reading too far from the expected one, and a second run answered "n" stops before the first map.
     Fake devices and brain, a temporary lab database and output folder (never the lab database or results/)."""
     import builtins
     import tempfile
-    import threading
     global SETTINGS
     tol = SETTINGS["start_tolerance_C"]
     near = {"box_C": SETTINGS["stand_in_box_C"] + tol / 2, "slm_C": 25.0 - tol / 2}
@@ -273,27 +283,50 @@ def self_test() -> None:
             pass
     assert label_arg("box_half2") == "box_half2"
     print(f"start check: close readings pass, far one warns: {far[0]}")
-    start = stand_in.start
-    down_after_s = 45                                    # s, after the first map and a step or two
+    step = {"t_s": 60.0, "eta": 30.0, "last_check": 0.9, "map_age_s": 50.0, "slm_C": 25.0, "box_C": 23.3, "room_C": None,
+            "action": "-", "box_age_s": 0.0}
+    normal = "t     60 s  eta   30.0  check 0.900  map age 50 s  SLM 25.00 C  box 23.30 C  room - C  agent: -"
+    assert step_line(step) == normal
+    old_line = step_line({**step, "box_age_s": 42.3})
+    assert old_line == normal.replace("box 23.30 C", "box 23.30 C (old, 42 s)")
+    print(f"old reading: {old_line}")
+    start, on_step = stand_in.start, MapTask.on_step
+    servers, n_calls = [], []
 
-    def start_and_fail_later(*args):
-        server, box_url, room_url = start(*args)
-        threading.Timer(down_after_s, lambda: setattr(server, "box_down", True)).start()
-        return server, box_url, room_url
+    def start_and_keep(*args):
+        started = start(*args)
+        servers.append(started[0])
+        return started
+
+    def on_step_with_outages(task):
+        n_calls.append(1)
+        servers[-1].box_down = len(n_calls) == 2
+        on_step(task)
+        servers[-1].box_down = len(n_calls) >= 3
 
     with tempfile.TemporaryDirectory() as tmp:
-        stand_in.start, SETTINGS = start_and_fail_later, {**SETTINGS, "fake_out_dir": tmp}
+        stand_in.start, MapTask.on_step = start_and_keep, on_step_with_outages
+        SETTINGS = {**SETTINGS, "fake_out_dir": tmp, "step_s": 15}
         try:
             out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"), label="self_test",
                                   expect_box_C=SETTINGS["stand_in_box_C"], expect_slm_C=25.0)
         finally:
-            stand_in.start = start
+            stand_in.start, MapTask.on_step = start, on_step
         summary = json.loads((out / "summary.json").read_text())
         n_steps = len((out / "steps.csv").read_text().splitlines()) - 1
         print(f"self-test: stopped_by {summary['stopped_by']!r} after {summary['duration_s']:.0f} s, {n_steps} steps in "
               f"steps.csv, files {sorted(f.name for f in out.iterdir())}")
         assert stopped_by == summary["stopped_by"] and stopped_by.startswith("error: LabError: box read missed")
-        assert n_steps == summary["steps"] >= 1 and summary["duration_s"] < 600
+        assert n_steps == summary["steps"] == 3 and summary["duration_s"] < 600
+        with open(out / "steps.csv") as f:
+            rows = list(csv.DictReader(f))
+        ages = [float(row["box_age_s"]) for row in rows]
+        print(f"box reading ages {ages} s, missed {summary['box_reads_missed']}, longest gap "
+              f"{summary['box_longest_gap_s']:.1f} s")
+        assert list(rows[0])[-1] == "box_age_s" and ages[0] == ages[2] == 0 and ages[1] > 0
+        # Step 2 misses two reads (temperature and status), the end max_box_misses in a row.
+        assert summary["box_reads_missed"] == 2 + REAL_BOX["max_box_misses"]
+        assert ages[1] <= summary["box_longest_gap_s"] < 600
         assert (out / "01_eta_maps_checks_temperatures.png").exists()
         assert out.name.startswith("real_agent_fake_self_test_") and summary["label"] == "self_test"
         assert summary["start"]["warnings"] == [] and abs(summary["start"]["box_C"] - SETTINGS["stand_in_box_C"]) <= tol
@@ -309,6 +342,7 @@ def self_test() -> None:
         summary = json.loads((out / "summary.json").read_text())
         print(f"declined run: stopped_by {stopped_by!r}, asked {asked}, warnings {summary['start']['warnings']}")
         assert stopped_by == summary["stopped_by"] == "declined at start check" and len(asked) == 1
+        assert summary["box_reads_missed"] == 0 and summary["box_longest_gap_s"] == 0
         assert summary["steps"] == 0 and summary["maps"] == 0 and len(summary["start"]["warnings"]) == 1
         assert out.name.startswith("real_agent_fake_far_")
     print("real_run.py self-test passed (fake devices, stand-in box, temporary folders)")

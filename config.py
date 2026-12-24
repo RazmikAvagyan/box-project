@@ -360,12 +360,14 @@ DEVICE_LOCK = {
     "retry_s": 0.05,               # s, between two tries [estimate]
     # Other lab software that uses the devices: the name the page shows and a regular expression, any case, for one line
     # "<program name> | <command line>" of Windows' list of running programs. While one of them runs, the chatbot refuses
-    # the real lab. [estimate: check the names once on the lab PC]
+    # the real lab. [source: names checked on the lab PC, 2026-12-24]
     "other_programs": {
         # "blink" in the program's name (not in the command line: Chrome and VS Code have --blink-settings=... there), or
-        # the program itself, not a file it opened, in a "Meadowlark Optics" folder
+        # the program itself, not a file it opened, in a "Meadowlark Optics" folder. On the lab PC: BlinkPlus.exe in
+        # "C:\Program Files\Meadowlark Optics\Blink OverDrive Plus", found by this pattern
         "Blink": r'^[^|]*blink[^|]*\.exe \||\| "?[a-z]:(?:(?!\.exe)[^"])*meadowlark optics[\\/]',
-        # Python with a .py file in a tm_engineering folder (not an editor, nor only its python.exe there)
+        # Python with a .py file in a tm_engineering folder (not an editor, nor only its python.exe there). It is a folder
+        # of scripts and notebooks, not one program: a script started with its full path is found, a notebook is not
         "tm_engineering": r'^pyw?(?:thon[\w.]*)?\.exe \| .*tm_engineering[\\/](?:(?!\.exe)[^"])*\.pyw?\b',
     },
     "program_list_timeout_s": 20,  # s, reading the list of running programs [estimate]
