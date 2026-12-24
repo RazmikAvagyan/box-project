@@ -344,6 +344,15 @@ HARDWARE = {
     "fake_out_dir": "results/hardware_test_fake",     # hardware_test.py with the fake devices (not committed)
 }
 
+LASER = {
+    # real_lab/laser.py: the lab laser (Class 4, 532 nm), switched by a person only, never by an agent, the chatbot or a run
+    "port": "COM3",                # its serial port on the lab PC [source: lab PC]
+    "baud": 9600,                  # [source: lab PC]
+    "open_wait_s": 2,              # s, between opening the port and the command [source: lab PC]
+    "sent_wait_s": 1,              # s, between the command and closing the port [source: lab PC]
+    "timeout_s": 2,                # s, a write that takes longer has failed [estimate]
+}
+
 DEVICE_LOCK = {
     # real_lab/device_lock.py: one program at a time controls the real SLM, camera and box
     "file": os.environ.get("DEVICE_LOCK_FILE") or os.path.expanduser("~/.box_lab_devices.lock"),   # the variable: tests only

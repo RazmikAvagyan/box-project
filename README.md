@@ -259,6 +259,18 @@ have not been checked on the lab PC yet.** The check cannot find everything: `py
 tm_engineering folder has no folder name in its command line. So the page always asks you to close Blink and any other
 lab software first.
 
+## The laser
+
+`real_lab/laser.py` switches the lab laser (Class 4, 532 nm) on and off from the lab PC. Only a person may use it: agents,
+the chatbot and the run programs never do, and its self-test checks this.
+
+    python -m real_lab.laser on      # asks first; only a typed "yes" sends the command
+    python -m real_lab.laser off     # works at once, no question
+    python -m real_lab.laser --test  # self-test with a fake serial port, no hardware
+
+Wear goggles. The program cannot read the laser's state: "command sent" does not prove that the laser is on or off, so
+check it yourself. If sending fails, the laser may still be ON: switch it off by hand. Settings: `LASER` in config.py.
+
 ## Settings for the plots and the sample
 
 - **Main PID of the plots**: `PLOTS["main_pid"]` in config.py, a key of `PID_TUNING` (`"refined"` = PID 3000/0.36, tuned in simulation; `"first_search"` = PID 800/0.5, the first grid search, run on the real box in test 3). Plots that show one PID use it (agents 01, scenario 01 and 02, drift test 01); plots that compare PIDs show it next to PID 200/4, the real box today (thermostat 01, which also shows PID 800/0.5, thermostat 03, the long drift test 02, the comparison plot and agents 02). `THERMOSTAT` (200/4) is not changed. Setting `"first_search"` switches all of this to 800/0.5.

@@ -9,6 +9,7 @@ langgraph==1.2.24
 # newer versions must be compiled with Rust there.
 cryptography==48.0.1
 mcp==2.3.0                # the MCP server (mcp_server/server.py); 2.x calls FastMCP "MCPServer"
+pyserial==3.5             # only on the lab PC: the laser's serial port (real_lab/laser.py)
 # the local chat page (chatbot/server.py); already installed with mcp, listed because the chatbot imports them
 starlette==1.7.0
 uvicorn==0.54.0
