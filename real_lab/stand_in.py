@@ -2,7 +2,7 @@
 stand_in.py - a read-only stand-in for the box web API and the room server on 127.0.0.1, for runs at home.
 
 GET <base>/api/status gives box JSON (temperature, filtered, target, duty 0: the cooler is off) and GET <base>/room the
-room server JSON with the configured channel; every other request (any POST) gets 405. With writable=True, POSTs to
+room server JSON with the configured channel (room_C: its internal sensor, probe_C: the external probe; None: no value); every other request (any POST) gets 405. With writable=True, POSTs to
 REAL_BOX target_path ({"target": T}, changes the status target), pid_path ({"kp", "ki", "kd"}) and output_path
 ({"duty", "timeout_s"}: sets the status "manual" flag and duty, -1 cancels; answered with the new state) are accepted and
 recorded in server.posts as (path, body); the status then also says "manual" (false at the start). With server.box_down set, a box GET is closed without an answer (the box gone
@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from config import REAL_BOX
 
 
-def start(box_C: float, target_C: float, room_C: float, probe_C: float,
+def start(box_C: float, target_C: float, room_C: float | None, probe_C: float | None,
           writable: bool = False) -> tuple[HTTPServer, str, str]:
     """Start the stand-in in a background thread; returns (server, box status URL, room URL). writable: accept the
     target, PID and output POSTs (else every POST gets 405). Stop with server.shutdown() and server.server_close()."""

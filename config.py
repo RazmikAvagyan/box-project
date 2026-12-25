@@ -401,8 +401,8 @@ REAL_AGENT_RUN = {
     # Stand-in box and room for home tests (--fake): read-only, values like the lab on 2026-11-27
     "stand_in_box_C": 22.4,
     "stand_in_target_C": 20.0,
-    "stand_in_room_C": 20.6,
-    "stand_in_probe_C": 21.3,
+    "stand_in_room_C": 20.6,       # the internal sensor
+    "stand_in_probe_C": 21.3,      # the external probe
     # The fake sample drifts in fake runs, so maps go stale as on the real setup [estimate: the real reference frames'
     # correlation 0.9 after ~150 s and 0.5 after ~450 s, 2026-11-27]
     "fake_drift_tau_s": 1500,
@@ -593,6 +593,12 @@ REAL_BOX = {
     "room_url": os.environ.get("ROOM_URL", ""),          # room JSON, all channels (GET only); set in .env, see .env.example
     "room_channel": "BiglabTable1",                      # the room sensor about 30 cm from the box [source: the room
                                                          # server renamed its channels on 2026-11-26; "biglab" before]
+    # The main room temperature on the real setup: "probe" (the external probe on a cable, near the box) or "internal" (the
+    # sensor in the device's case). They differ, so a main sensor without a value = room temperature unknown, never the
+    # other one (real_lab/room.py) [source: lab, 2026-12-25: probe 21.3 C, internal 23.8 C]
+    "room_sensor": "probe",
+    "room_range_C": (5.0, 45.0),                         # C, a value of either sensor outside this counts as missing: a
+                                                         # broken or unplugged sensor may send -127 or 85 [estimate]
     "room_interval_s": 60,                               # s, room read this often (new samples every ~5-10 min)
     "out_dir": "results/real_box",
     "duty_max": 1023,                                    # 10-bit PWM full scale [source: box web page]

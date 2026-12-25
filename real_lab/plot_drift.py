@@ -3,7 +3,8 @@ plot_drift.py - the plot and a short text summary of one stability run of real_l
 columns t_s, slm_C, box_C, box_duty, room_C, room_probe_C, mean, corr; box and room may be NaN). The .npz is only read.
 
 Top: the correlation of each frame to the first, with the times it first drops below DRIFT_RUN corr_levels; bottom:
-SLM, box air (the box sensor, not its filtered value) and room temperatures, and the SLM rise since the start.
+SLM, box air (the box sensor, not its filtered value) and room temperatures (room_C = internal sensor, room_probe_C =
+external probe; the main one, REAL_BOX room_sensor, first), and the SLM rise since the start.
 drift.py calls plot() after every run.
 
 python -m real_lab.plot_drift <run.npz> [--out <png>] [--note "box closed"]   default: <npz stem>_drift.png beside it
@@ -21,6 +22,7 @@ import numpy as np
 
 from analysis import plots
 from config import DRIFT_RUN as SETTINGS
+from real_lab import room as rooms
 
 
 def load(path: str | Path) -> dict[str, np.ndarray]:
@@ -45,10 +47,12 @@ def crossing_min(run: dict[str, np.ndarray], level: float) -> float | None:
 def summary(run: dict[str, np.ndarray], levels: list[float]) -> str:
     """Duration, start and end temperatures (first and last measured value), and the crossing times of levels."""
     lines = [f"duration {run['t_s'][-1] / 60:.1f} min ({len(run['t_s'])} frames)"]
-    for key, name in [("slm_C", "SLM"), ("box_C", "box air (sensor)"), ("room_C", "room")]:
-        ok = run[key][np.isfinite(run[key])]
-        lines.append(f"{name}: " + ("not measured" if ok.size == 0 else
-                                    f"{ok[0]:.2f} -> {ok[-1]:.2f} C ({ok[-1] - ok[0]:+.2f} C)"))
+    def change(values: np.ndarray) -> str:
+        ok = values[np.isfinite(values)]
+        return "not measured" if ok.size == 0 else f"{ok[0]:.2f} -> {ok[-1]:.2f} C ({ok[-1] - ok[0]:+.2f} C)"
+    lines += [f"SLM: {change(run['slm_C'])}", f"box air (sensor): {change(run['box_C'])}"]
+    (name, main), *other = rooms.curves(run["room_C"], run.get("room_probe_C"))
+    lines.append(f"{name}: {change(main)}" + "".join(f" [{label}: {change(values)}]" for label, values in other))
     for level in levels:
         t = crossing_min(run, level)
         lines.append(f"corr below {level:g}: " + ("never" if t is None else f"at {t:.1f} min"))
@@ -69,7 +73,7 @@ def plot(npz: str | Path, out: str | Path | None = None, note: str = "box closed
              f"run {start}, {run['t_s'][-1] / 60:.0f} min" + (f", {note}" if note else ""))
     return plots.plot_drift_run(run, {level: crossing_min(run, level) for level in SETTINGS["corr_levels"]},
                                 Path(out) if out else npz.with_name(f"{npz.stem}_drift.png"), title,
-                                SETTINGS["plot_dpi"])
+                                SETTINGS["plot_dpi"], rooms.curves(run["room_C"], run.get("room_probe_C")))
 
 
 def self_test() -> None:
@@ -86,6 +90,11 @@ def self_test() -> None:
         png = plot(npz)
         print(f"saved {png.name}")
         assert png == Path(tmp) / "2026-12-02_14-08-57_drift.png" and png.stat().st_size > 0
+        text = summary(load(npz), [])
+        assert "room (probe): 20.90 -> 20.90 C" in text and "room (internal): 20.50 -> 20.50 C" in text
+        assert (text.index("(probe)") < text.index("(internal)")) == (rooms.main_sensor() == "probe")
+        old = {k: v for k, v in load(npz).items() if k != "room_probe_C"}
+        assert "room (internal): 20.50" in summary(old, []) and "probe" not in summary(old, [])
         assert abs(crossing_min(load(npz), 0.5) - 3.5) < 1e-9 and crossing_min(load(npz), 0.0) is None
     print("plot_drift.py self-test passed (temporary folder)")
 

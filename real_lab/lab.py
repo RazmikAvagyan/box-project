@@ -6,7 +6,8 @@ BOX_URL from .env, the status JSON; targets are POSTed as {"target": T} to REAL_
 "ki", "kd"} to "pid_path", manual cooler power as {"duty", "timeout_s"} to "output_path", on the same host). Writes only with BOX_WRITE=1 in .env (REAL_BOX read_only False), else ReadOnlyError.
 The box has no on/off endpoint: set_control(False) sets REAL_BOX "off_target_C" (above the box temperature, so the cooler
 stays idle, PWM 0) and keeps the last target; set_control(True) sets that target back. The room temperature comes from
-ROOM_URL (the room channel, read at most every room_interval_s).
+ROOM_URL (the room channel, read at most every room_interval_s): REAL_BOX room_sensor is the main one of its two sensors,
+both are in get_temperature().
 
 measure_map, check_map and focus use the real SLM and camera (real_lab/hardware.py), opened on the first optics call
 (then warm_up) and kept open until close(); box-only use never touches them. N = slm_macro_grid^2 SLM inputs (random
@@ -42,6 +43,7 @@ from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
 from real_lab import device_lock, hardware
+from real_lab import room as rooms
 from real_lab.logger import SSL_CONTEXT, read_room
 
 
@@ -151,7 +153,9 @@ class RealLab(Lab):
         self._linearity, self._light_normal = {}, None   # per shutter divisor, once per session
         self._light_mask = None                    # reference pixels not clipped at the normal shutter (camera shape)
         self._start = time.monotonic()
-        self._room, self._room_t = None, -float("inf")
+        rooms.main_sensor(self.s["room_sensor"])   # a wrong setting stops here, not later as "room unknown"
+        self._rooms, self._room_t = (None, None), -float("inf")     # (internal, probe) in C
+        self._room_noted = set()                   # sensors whose false number is already in the log
         self.state = state
         self.run_id = None if state is None else state.start_run(run_name, 0, {"box_url": "BOX_URL from .env"})
         self.last_row_t = -float("inf")
@@ -183,19 +187,28 @@ class RealLab(Lab):
         return self._box_reader.read()[0]
 
     def room(self) -> float | None:
-        """Room temperature in C from the room sensor's case sensor (room_temp; the logger also saves its probe, which
-        reads about 0.65 C warmer and made the box fit need an unphysical -3.2 W internal heat), read at most every
-        room_interval_s; None if the read fails or there is no ROOM_URL."""
+        """The room temperature in C: the main sensor (REAL_BOX room_sensor), None if it has no value. The other sensor is
+        never used instead. (In November the probe read about 0.65 C warmer than the internal sensor and made the box fit
+        need an unphysical -3.2 W internal heat, so the fit uses the internal one.)"""
+        return rooms.split(*self.both_rooms(), self.s["room_sensor"])[0]
+
+    def both_rooms(self) -> tuple[float | None, float | None]:
+        """(internal sensor, external probe) of the room device in C, read at most every room_interval_s; None for a sensor
+        without a value, both None if the read fails or there is no ROOM_URL."""
         if not self.room_url:
-            return None
+            return None, None
         if self.clock - self._room_t >= self.s["room_interval_s"]:
             try:
-                self._room = float(read_room(self.room_url, self.s["room_channel"], self.s["room_timeout_s"])["room_temp"])
+                sample = read_room(self.room_url, self.s["room_channel"], self.s["room_timeout_s"],
+                                   lambda text: self.note(text, level="warning"), self._room_noted)
+                self._rooms = rooms.number(sample["room_temp"]), rooms.number(sample["room_probe_temp"])
+                if rooms.split(*self._rooms, self.s["room_sensor"])[0] is None:
+                    self._log(f"room temperature unknown: the {self.s['room_sensor']} sensor has no value")
             except Exception as error:
                 self._log(f"room read failed ({error})")
-                self._room = None
+                self._rooms = None, None
             self._room_t = self.clock
-        return self._room
+        return self._rooms
 
     def _record(self, t_s: float, action: str, args: dict, result) -> None:
         """One action in the lab database, if there is one."""
@@ -233,11 +246,14 @@ class RealLab(Lab):
         self._record(t_start, "wait", {"seconds": seconds}, None)
 
     def get_temperature(self) -> dict:
-        """Box filtered (as "kalman"), raw and target, and the room temperature (None if unknown), in C."""
+        """Box filtered (as "kalman"), raw and target, and the room temperature (None if unknown), in C: "room" is the main
+        sensor, named in "room_sensor"; "room_internal" and "room_probe" are both sensors."""
         box = self._box()
         self.temperature_age_s = self.reading_age_s()
+        internal, probe = self.both_rooms()
         reading = {"kalman": float(box["filtered"]), "raw": float(box["temperature"]), "target": float(box["target"]),
-                   "room": self.room()}
+                   "room": rooms.split(internal, probe, self.s["room_sensor"])[0],
+                   "room_sensor": self.s["room_sensor"], "room_internal": internal, "room_probe": probe}
         self._log(f"get_temperature kalman {reading['kalman']:.3f} raw {reading['raw']:.3f}")
         return reading
 
@@ -595,7 +611,9 @@ if __name__ == "__main__":
 
     reading = lab.get_temperature()
     print(f"get_temperature: {reading}")
-    assert reading == {"kalman": 20.25, "raw": 20.31, "target": 20.0, "room": 21.4}
+    main_room = {"probe": 21.0, "internal": 21.4}[REAL_BOX["room_sensor"]]
+    assert reading == {"kalman": 20.25, "raw": 20.31, "target": 20.0, "room": main_room,
+                       "room_sensor": REAL_BOX["room_sensor"], "room_internal": 21.4, "room_probe": 21.0}
     status = lab.get_status()
     assert status["duty"] == 412 and status["control"] is None and status["map_age_s"] is None
     assert lab.truth() is None, "nobody knows the true temperature of the real box"
@@ -603,7 +621,7 @@ if __name__ == "__main__":
     # Through SafeLab as the operator: a target above room - margin is sent, with a warning note.
     operator = SafeLab(lab, "operator")
     from config import LAB_LIMITS
-    near_room = round(room["channels"][0]["latest"]["temperature"] - LAB_LIMITS["room_margin_C"] + 0.1, 6)
+    near_room = round(main_room - LAB_LIMITS["room_margin_C"] + 0.1, 6)
     # read_only comes from .env: only BOX_WRITE=1 makes the box writable (a fresh Python per value; a value already in
     # the environment wins over .env, so the local .env cannot change this check).
     import os

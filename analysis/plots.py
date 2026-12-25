@@ -446,14 +446,13 @@ def plot_real_box_test(
     t_s: np.ndarray,
     T_box: np.ndarray,
     target: np.ndarray,
-    T_room: np.ndarray,
-    T_probe: np.ndarray,
+    rooms: list[tuple[str, np.ndarray]],
     power_pct: np.ndarray,
     path: str | Path,
     title: str = "Real box test",
 ) -> Path:
-    """Logged real box, two stacked panels over time (minutes, from 0): box temperature, target, room (dashed) and
-    room probe (dotted), all (n,) in °C; below, the cooler power (n,) in % of full PWM (0 to 100).
+    """Logged real box, two stacked panels over time (minutes, from 0): box temperature, target and the
+    room curves (label, values; the main sensor first, dashed, the other dotted), all (n,) in °C; below, the cooler power (n,) in % of full PWM (0 to 100).
     Room values may be NaN (failed reads). Grey vertical lines at each target change."""
     fig, (ax, ax_p) = plt.subplots(2, 1, figsize=(FIGSIZE[0], 1.4 * FIGSIZE[1]), sharex=True,
                                    gridspec_kw={"height_ratios": [3, 1.3]})
@@ -461,8 +460,8 @@ def plot_real_box_test(
     t = t_s / 60.0
     ax.plot(t, T_box, linewidth=1.5, color="black", label="box temperature")
     ax.plot(t, target, linewidth=1.2, linestyle="-.", color="green", label="target")
-    ax.plot(t, T_room, linestyle="--", linewidth=1.5, color="tab:orange", label="room (next to box)")
-    ax.plot(t, T_probe, linestyle=":", linewidth=2.0, color="tab:red", label="room probe (far side)")
+    for (label, T), style, width, color in zip(rooms, ("--", ":"), (1.5, 2.0), ("tab:orange", "tab:red")):
+        ax.plot(t, T, linestyle=style, linewidth=width, color=color, label=label)
     for a in (ax, ax_p):
         for i in np.flatnonzero(np.diff(target) != 0) + 1:
             a.axvline(t[i], linewidth=1.0, color="gray")
@@ -472,7 +471,7 @@ def plot_real_box_test(
         ax.text(t[i], 0.98, f" {target[i - 1]:g} → {target[i]:g} °C ", va="top", ha="right" if right else "left",
                 fontsize=9, color="gray", transform=ax.get_xaxis_transform())
     # The scale follows the box and the room; a target far outside them (e.g. 30 °C = cooler off) leaves the panel.
-    lo, hi = _y_range(ax, *[a[np.isfinite(a)] for a in (T_box, T_room, T_probe)], min_span=1.0, margin=0.1)
+    lo, hi = _y_range(ax, *[a[np.isfinite(a)] for a in (T_box, *(T for _, T in rooms))], min_span=1.0, margin=0.1)
     off = sorted({float(v) for v in target if v < lo or v > hi})
     ax.set_ylabel("temperature (°C)")
     ax.set_title(f"temperatures (scale {lo:.1f} to {hi:.1f} °C"
@@ -740,10 +739,11 @@ def plot_kalman_summary(
 
 
 def plot_agent_run(steps: dict[str, np.ndarray], maps: np.ndarray, checks: tuple[np.ndarray, np.ndarray], path: str | Path,
-                   title: str) -> Path:
+                   title: str, rooms: list[tuple[str, np.ndarray]] | None = None) -> Path:
     """One agent run of the real setup over time (min), three panels: the focus enhancement eta of every step photo
     (steps "t_s", "eta" (n,)) with a vertical line at every new map (maps: t_s (k,)) and a dotted one at every map check;
-    the check values (checks: t_s (j,), correlation (j,)); and the temperatures (steps "slm_C", "box_C", "room_C")."""
+    the check values (checks: t_s (j,), correlation (j,)); and the temperatures (steps "slm_C", "box_C" and the
+    room curves (label, values (n,)), the main sensor first; None: steps "room_C")."""
     fig, (ax_e, ax_c, ax_t) = plt.subplots(3, 1, figsize=(FIGSIZE[0], 1.8 * FIGSIZE[1]), sharex=True, layout="constrained",
                                            gridspec_kw={"height_ratios": [3, 1.5, 2]})
     fig.suptitle(title)
@@ -754,9 +754,10 @@ def plot_agent_run(steps: dict[str, np.ndarray], maps: np.ndarray, checks: tuple
     for k, t_check in enumerate(checks[0]):
         ax_e.axvline(t_check / 60.0, color="tab:blue", linestyle=":", linewidth=1, label="map check" if k == 0 else None)
     ax_c.plot(checks[0] / 60.0, checks[1], "o", color="tab:blue", label="map check (prediction correlation)")
-    for key, style, name in [("slm_C", "-", "SLM"), ("box_C", "--", "box"), ("room_C", ":", "room")]:
-        if np.isfinite(steps[key]).any():
-            ax_t.plot(t, steps[key], linestyle=style, linewidth=1.5, label=name)
+    rooms = [("room", steps["room_C"])] if rooms is None else rooms
+    for (name, T), style in zip([("SLM", steps["slm_C"]), ("box", steps["box_C"]), *rooms], ("-", "--", ":", "-.")):
+        if np.isfinite(T).any():
+            ax_t.plot(t, T, linestyle=style, linewidth=1.5, label=name)
     ax_e.set_ylabel("focus enhancement η")
     ax_c.set_ylabel("check")
     ax_t.set_ylabel("temperature (°C)")
@@ -885,11 +886,12 @@ def plot_drift_runs(runs: dict[str, dict], path: str | Path, title: str) -> Path
 
 
 def plot_drift_run(run: dict[str, np.ndarray], crossings: dict[float, float | None], path: str | Path, title: str,
-                   dpi: int = 150) -> Path:
+                   dpi: int = 150, rooms: list[tuple[str, np.ndarray]] | None = None) -> Path:
     """One stability run (dict of (n,) arrays: t_s, corr, slm_C, box_C, room_C; NaN rows skipped). Top: the correlation
     of each frame to the first (dots and line), a grey line at 0, dashed lines at the crossings' levels with the time
-    (min) the run first drops below each (None: never). Bottom: SLM, box air (the box sensor) and room temperature, right axis
-    the SLM rise since the start. Time in min."""
+    (min) the run first drops below each (None: never). Bottom: SLM, box air (the box sensor) and room temperature
+    (rooms: (label, values (n,)), the main sensor first; None: run "room_C"), right axis the SLM rise since the start. Time
+    in min."""
     fig, (ax_c, ax_t) = plt.subplots(2, 1, figsize=(FIGSIZE[0], 1.5 * FIGSIZE[1]), sharex=True, layout="constrained")
     fig.suptitle(title)
     t = run["t_s"] / 60.0
@@ -900,10 +902,12 @@ def plot_drift_run(run: dict[str, np.ndarray], crossings: dict[float, float | No
         ax_c.text(t[-1], level, f"{level:g} at {t_cross:.1f} min" if t_cross is not None else f"{level:g}: never",
                   ha="right", va="bottom", fontsize=10, bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
     ax_c.set_ylabel("correlation to the first frame")
-    for key, color, name in [("slm_C", "C3", "SLM"), ("box_C", "C0", "box air (sensor)"), ("room_C", "C2", "room")]:
-        ok = np.isfinite(run[key])
+    rooms = [("room", run["room_C"])] if rooms is None else rooms
+    for (name, T), color, style in zip([("SLM", run["slm_C"]), ("box air (sensor)", run["box_C"]), *rooms],
+                                       ("C3", "C0", "C2", "C2"), ("-", "-", "-", ":")):
+        ok = np.isfinite(T)
         if ok.any():
-            ax_t.plot(t[ok], run[key][ok], color=color, linewidth=1.5, label=name)
+            ax_t.plot(t[ok], T[ok], color=color, linewidth=1.5, linestyle=style, label=name)
     slm_0 = run["slm_C"][np.isfinite(run["slm_C"])][0]
     rise = ax_t.secondary_yaxis("right", functions=(lambda T: T - slm_0, lambda d: d + slm_0))
     rise.set_ylabel("SLM rise since the start (°C)")
@@ -1253,7 +1257,7 @@ if __name__ == "__main__":
                                     "b": (t * 60, correlations["with temperature control"] * 50, t < 0)},
                                    [(60.0, "event")], out / "policy_comparison.png"),
             plot_real_box_test(hold["t_s"], hold["T_filtered"], np.where(hold["t_s"] < 30, TARGET_C, TARGET_C + 0.5),
-                               np.full_like(hold["t_s"], 22.0), np.full_like(hold["t_s"], np.nan),
+                               [("room (probe)", np.full_like(hold["t_s"], 22.0)), ("room (internal)", np.full_like(hold["t_s"], np.nan))],
                                hold["duty"] / 10.23, out / "real_box_test.png"),
             plot_fit_overview(hold["t_s"] / 60, hold["T_raw"], hold["T_true"], hold["duty"] / 10.23, hold["duty"] / 10.23,
                               [(0.0, 2.0, "rest"), (2.0, 4.0, "hold")], out / "fit_overview.png", "Fit"),

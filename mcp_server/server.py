@@ -190,7 +190,9 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
     @server.tool()
     async def get_temperature() -> dict:
-        """Box thermometer in °C: Kalman estimate, raw reading, target, and the room temperature (null if unknown).
+        """Box thermometer in °C: Kalman estimate, raw reading, target, and the room temperature "room" (null if unknown).
+        On the real lab the room has two sensors: "room" is the main one (its name is in room_sensor), room_internal and
+        room_probe are both; they can differ by some degrees. If "room" is null, do not use the other sensor instead.
         reading_old true: the box did not answer, the values are old (reading_age_s)."""
         return call("get_temperature", {}, lambda: reading(door.get_temperature))
 

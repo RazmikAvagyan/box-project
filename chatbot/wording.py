@@ -178,7 +178,7 @@ def clean(value):
 
 
 # Decimals of the values that the model and the page get; names ending in _s are times, in whole seconds.
-DECIMALS = {**dict.fromkeys(("kalman", "raw", "target", "room", "T", "last_raw", "last_filtered"), 2),
+DECIMALS = {**dict.fromkeys(("kalman", "raw", "target", "room", "room_internal", "room_probe", "T", "last_raw", "last_filtered"), 2),
             **dict.fromkeys(("check", "last_check", "check_map"), 3), **dict.fromkeys(("eta", "last_eta", "mean_eta"), 1)}
 NUMBER = r"-?\d+\.\d+(?:e[+-]?\d+)?(?!\w|\.\d)"
 NAMED = re.compile(rf"""\b({'|'.join(DECIMALS)}|[a-z_]+_s)(["']?[:= ]+)({NUMBER})""")
@@ -310,6 +310,15 @@ def reading_text(r: dict) -> str:
     return f"Box temperature {T:.2f} °C" if is_number(T) else "Box temperature: no sensor data"
 
 
+def room_text(r: dict) -> str:
+    """The room temperature of a get_temperature result: the main sensor, on the real lab the other one in brackets."""
+    main = num(r.get("room"), 1, " °C", "temperature unknown")
+    if r.get("room_sensor") not in ("probe", "internal"):
+        return f"room {main}"
+    other = "internal" if r["room_sensor"] == "probe" else "probe"
+    return f"room {main} ({other} {num(r.get(f'room_{other}'), 1, ' °C')})"
+
+
 def map_text(r: dict, fake: bool) -> str:
     """Map age, last check and last focus of a status, in one sentence."""
     if r.get("map_age_s") is None:
@@ -407,8 +416,7 @@ def sentence(tool: str, args: dict, ok: bool, r, lab: str, fake: bool = False) -
     warning = warning_text(get("warning"))
     count = lambda key, what: f"{len(get(key) or [])} {what}, see the details."
     texts = {
-        "get_temperature": lambda: f"{reading_text(r)}{sim}, target {num(get('target'), 2, ' °C')}, room "
-                                   f"{num(get('room'), 1, ' °C', 'temperature unknown')}.",
+        "get_temperature": lambda: f"{reading_text(r)}{sim}, target {num(get('target'), 2, ' °C')}, {room_text(r)}.",
         "get_status": lambda: f"{reading_text(r)}{sim}, target {num(get('target'), 2, ' °C')}, cooler duty "
                               f"{num(get('duty'), 0)} of 1023. {map_text(r, fake)}.",
         "get_log": lambda: count("lines", "lines of the lab log"),
@@ -609,4 +617,11 @@ if __name__ == "__main__":
                                                  "reading_age_s": 130.0}, "real")
     print(old)
     assert old.startswith("No answer from the box, last reading 20.25 °C, 2 min 10 s ago")
+    both = {"kalman": 20.25, "target": 20.0, "room": 21.3, "room_sensor": "probe", "room_internal": 23.8, "room_probe": 21.3}
+    for change, text in [({}, "room 21.3 °C (internal 23.8 °C)."),
+                         ({"room": 23.8, "room_sensor": "internal"}, "room 23.8 °C (probe 21.3 °C)."),
+                         ({"room": None, "room_probe": None}, "room temperature unknown (internal 23.8 °C).")]:
+        said = sentence("get_temperature", {}, True, {**both, **change}, "real")
+        assert said.endswith(text), (said, text)
+    print(said)
     print("wording.py self-test passed")

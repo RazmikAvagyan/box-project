@@ -23,6 +23,9 @@ A missed box read reuses the last good value: the step's line then says "(old, N
 steps.csv has the reading's age in box_age_s (0 = live; runs before 2026-12-24 have no such column), and summary.json
 and the text at the end give the missed reads (box_reads_missed) and the longest gap (box_longest_gap_s).
 
+Both room sensors are saved: room_C is always the internal one, room_probe_C (last column, since 2026-12-25) the external
+probe. summary.json says which was the main one (room_sensor, REAL_BOX); it is printed first, the other in brackets.
+
 python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
 python -m agents.map_agent.real_run --brain rules          the rules baseline
 python -m agents.map_agent.real_run --brain rules --label box_open --expect_box_C 22.4   named run with a start check
@@ -56,6 +59,7 @@ from analysis import plots
 from config import REAL_AGENT_RUN as SETTINGS
 from config import HARDWARE, REAL_BOX, STATE
 from real_lab import device_lock, hardware, stand_in
+from real_lab import room as rooms
 from real_lab.hardware import FakeSLM
 from real_lab.lab import RealLab
 
@@ -66,7 +70,7 @@ def step_line(step: dict) -> str:
     old = f" (old, {step['box_age_s']:.0f} s)" if step["box_age_s"] else ""
     return (f"t {step['t_s']:6.0f} s  eta {step['eta']:6.1f}  check {fmt(step['last_check'], '.3f')}  map age "
             f"{fmt(step['map_age_s'], '.0f')} s  SLM {fmt(step['slm_C'], '.2f')} C  box {fmt(step['box_C'], '.2f')} C{old}  "
-            f"room {fmt(step['room_C'], '.2f')} C  agent: {step['action']}")
+            f"room {rooms.text(step['room_C'], step['room_probe_C'], ' C')}  agent: {step['action']}")
 
 
 class StartDeclined(Exception):
@@ -136,10 +140,11 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
     try:
         lab.open_hardware()                              # SLM and camera, warm-up (the first map would open them)
         reading = lab.get_temperature()
-        start = {"box_C": reading["kalman"], "room_C": reading["room"], "slm_C": lab.slm_temperature(),
+        start = {"box_C": reading["kalman"], "room_C": reading["room_internal"],
+                 "room_probe_C": reading["room_probe"], "slm_C": lab.slm_temperature(),
                  "expect_box_C": expect_box_C, "expect_slm_C": expect_slm_C, "tolerance_C": start_tolerance_C}
         fmt = lambda v: "-" if v is None else f"{v:.2f}"
-        print(f"start check: box {fmt(start['box_C'])} C, room {fmt(start['room_C'])} C, SLM {fmt(start['slm_C'])} C")
+        print(f"start check: box {fmt(start['box_C'])} C, room {rooms.text(start['room_C'], start['room_probe_C'], ' C')}, SLM {fmt(start['slm_C'])} C")
         warnings = start_check(start, expect_box_C, expect_slm_C, start_tolerance_C)
         start["warnings"] = warnings
         for warning in warnings:
@@ -166,11 +171,11 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             status = lab.get_status()
             step = {"t_s": task.step["t_step"], "eta": task.step["eta"], "last_check": status["last_check"],
                     "map_age_s": status["map_age_s"], "slm_C": lab.slm_temperature(),
-                    "box_C": task.step["reading"]["kalman"], "room_C": task.step["reading"]["room"], "action": action,
-                    "box_age_s": box_age_s}
+                    "box_C": task.step["reading"]["kalman"], "room_C": task.step["reading"]["room_internal"],
+                    "action": action, "box_age_s": box_age_s, "room_probe_C": task.step["reading"]["room_probe"]}
             steps.append(step)
             lab.note(f"step: eta {step['eta']:.2f}, SLM {step['slm_C']:.2f} C, box {step['box_C']:.2f} C, room "
-                     + ("-" if step["room_C"] is None else f"{step['room_C']:.2f}") + " C")
+                     + rooms.text(step["room_C"], step["room_probe_C"], " C"))
             print(step_line(step))
     except StartDeclined:
         stopped_by = "declined at start check"
@@ -191,7 +196,8 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
             server.server_close()
     run_settings = {"map_L_ratio": map_L_ratio, "phase_scale": phase_scale, "grid": s["grid"], "focus_point": s["focus_point"],
                     "check_every_s": s["check_every_s"], "min_map_gap_s": s["min_map_gap_s"],
-                    "watchdog_off": list(s["watchdog_off"]), "label": label, "start": start}
+                    "watchdog_off": list(s["watchdog_off"]), "label": label, "start": start,
+                    "room_sensor": rooms.main_sensor()}
     return finish(run_name, state, task, lab, steps, brain, duration_s, kind, run_settings, stopped_by), stopped_by
 
 
@@ -248,12 +254,13 @@ def finish(run_name: str, state: LabState, task: MapTask, lab: RealLab, steps: l
           f"({sum(len(c) for c in review['claims'].values())} sentences, {len(review['dropped'])} dropped)")
     if steps:
         arrays = {key: np.array([np.nan if st[key] is None else st[key] for st in steps], dtype=float)
-                  for key in ("t_s", "eta", "slm_C", "box_C", "room_C")}
+                  for key in ("t_s", "eta", "slm_C", "box_C", "room_C", "room_probe_C")}
         png = plots.plot_agent_run(arrays, np.array([m["t_s"] for m in maps if m["kind"] == "measure"]),
                                    (np.array([m["t_s"] for m in maps if m["kind"] == "check"]), np.array(checks)),
                                    out / "01_eta_maps_checks_temperatures.png",
                                    f"Map agent on the real setup ({kind} devices), brain {brain}, grid {SETTINGS['grid']}: "
-                                   f"focus η, maps and checks, temperatures\n{run_name}")
+                                   f"focus η, maps and checks, temperatures\n{run_name}",
+                                   rooms.curves(arrays["room_C"], arrays["room_probe_C"]))
         print(f"saved {png}")
     return out
 
@@ -283,9 +290,10 @@ def self_test() -> None:
             pass
     assert label_arg("box_half2") == "box_half2"
     print(f"start check: close readings pass, far one warns: {far[0]}")
-    step = {"t_s": 60.0, "eta": 30.0, "last_check": 0.9, "map_age_s": 50.0, "slm_C": 25.0, "box_C": 23.3, "room_C": None,
-            "action": "-", "box_age_s": 0.0}
-    normal = "t     60 s  eta   30.0  check 0.900  map age 50 s  SLM 25.00 C  box 23.30 C  room - C  agent: -"
+    step = {"t_s": 60.0, "eta": 30.0, "last_check": 0.9, "map_age_s": 50.0, "slm_C": 25.0, "box_C": 23.3, "room_C": 23.8,
+            "action": "-", "box_age_s": 0.0, "room_probe_C": None}
+    normal = "t     60 s  eta   30.0  check 0.900  map age 50 s  SLM 25.00 C  box 23.30 C  room {}  agent: -"
+    normal = normal.format({"probe": "- C (internal 23.80 C)", "internal": "23.80 C (probe - C)"}[rooms.main_sensor()])
     assert step_line(step) == normal
     old_line = step_line({**step, "box_age_s": 42.3})
     assert old_line == normal.replace("box 23.30 C", "box 23.30 C (old, 42 s)")
@@ -323,7 +331,15 @@ def self_test() -> None:
         ages = [float(row["box_age_s"]) for row in rows]
         print(f"box reading ages {ages} s, missed {summary['box_reads_missed']}, longest gap "
               f"{summary['box_longest_gap_s']:.1f} s")
-        assert list(rows[0])[-1] == "box_age_s" and ages[0] == ages[2] == 0 and ages[1] > 0
+        assert list(rows[0])[-2:] == ["box_age_s", "room_probe_C"] and ages[0] == ages[2] == 0 and ages[1] > 0
+        # Both room sensors in every row, in the start values and (the main one first) in the step notes.
+        both = (SETTINGS["stand_in_room_C"], SETTINGS["stand_in_probe_C"])
+        assert all((float(row["room_C"]), float(row["room_probe_C"])) == both for row in rows)
+        assert (summary["start"]["room_C"], summary["start"]["room_probe_C"]) == both
+        assert summary["room_sensor"] == REAL_BOX["room_sensor"]
+        note = LabState(str(Path(tmp) / "lab.sqlite")).query("SELECT text FROM notes WHERE text LIKE 'step:%'")[0]["text"]
+        print(note)
+        assert note.endswith(f"room {rooms.text(*both, ' C')}")
         # Step 2 misses two reads (temperature and status), the end max_box_misses in a row.
         assert summary["box_reads_missed"] == 2 + REAL_BOX["max_box_misses"]
         assert ages[1] <= summary["box_longest_gap_s"] < 600

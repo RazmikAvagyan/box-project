@@ -32,7 +32,8 @@ from box_simulation import thermostat
 from config import CONTROLLER as SETTINGS
 from config import LAB_LIMITS, REAL_BOX
 
-COLUMNS = ["time_s", "raw", "filtered", "target", "duty"]
+# room_C = the room device's internal sensor, room_probe_C = its external probe (empty in the simulation)
+COLUMNS = ["time_s", "raw", "filtered", "target", "duty", "room_C", "room_probe_C"]
 
 
 class Controller:
@@ -131,7 +132,8 @@ def run_hold(lab: SafeLab, controller: Controller, target: float, duration_s: fl
                 reading = lab.get_temperature()
                 duty = controller.step(reading, target, period_s)
                 lab.set_duty(duty, timeout_s)
-                writer.writerow([f"{lab.clock:.2f}", reading["raw"], controller.filtered, target, duty])
+                writer.writerow([f"{lab.clock:.2f}", reading["raw"], controller.filtered, target, duty,
+                                 reading.get("room_internal"), reading.get("room_probe")])
                 f.flush()
                 result["steps"] += 1
                 if progress is not None:

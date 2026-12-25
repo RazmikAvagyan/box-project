@@ -2,7 +2,8 @@
 drift.py - stability of the real setup: the same reference SLM image (the bias grating) every interval_s for duration_s.
 
 For each frame: its Pearson correlation to the first frame (all raw camera pixels), its mean, and the SLM, box and room
-temperatures (room: the case sensor and the probe in the air). The box is only read (GET requests); nothing is set,
+temperatures (room: always both sensors, room_C = the internal one, room_probe_C = the external probe; the printed line has
+the main one, REAL_BOX room_sensor, first). The box is only read (GET requests); nothing is set,
 through lab.BoxReader as in RealLab: a missed read is retried once, then that frame's box values are NaN (the last good
 reading is not written twice) with a warning. The box never stops a drift run: also without any good reading or after
 max_box_misses misses in a row the box values are NaN (one warning per frame) and the frames go on. Ctrl+C or an error
@@ -34,16 +35,18 @@ from config import HARDWARE, REAL_BOX
 from agents.core.lab_api import LabError
 from real_lab.hardware import FakeSLM, Camera, SLM, measure, reference_frame, warm_up
 from real_lab import device_lock, hardware, plot_drift
+from real_lab import room as rooms
 from real_lab.lab import BoxReader
 from real_lab.logger import get_json, read_room
 
 COLUMNS = ["t_s", "slm_C", "box_C", "box_duty", "room_C", "room_probe_C", "mean", "corr"]
 
 
-def box_and_room(box_reader: BoxReader | None, room_url: str, timeout_s: float) -> tuple[float, float, float, float]:
-    """(box temperature, box duty, room case sensor, room probe); NaN for anything not readable or not configured
+def box_and_room(box_reader: BoxReader | None, room_url: str, timeout_s: float,
+                 noted: set | None = None) -> tuple[float, float, float, float]:
+    """(box temperature, box duty, room internal sensor, room probe); NaN for anything not readable or not configured
     (box: no reader, a missed read, or the reader's LabError (no good reading yet, max_box_misses), with one warning:
-    the box never stops a drift run)."""
+    the box never stops a drift run). noted: the run's set for read_room, so that a false room value is reported once."""
     box_C = box_duty = room_C = probe_C = np.nan
     if box_reader is not None:
         try:
@@ -54,9 +57,9 @@ def box_and_room(box_reader: BoxReader | None, room_url: str, timeout_s: float) 
             print(f"WARNING {error}; box values NaN, the drift run goes on")
     if room_url:
         try:
-            room = read_room(room_url, REAL_BOX["room_channel"], timeout_s)
-            room_C = float(room["room_temp"]) if room["room_temp"] not in (None, "") else np.nan
-            probe_C = float(room["room_probe_temp"]) if room["room_probe_temp"] not in (None, "") else np.nan
+            room = read_room(room_url, REAL_BOX["room_channel"], timeout_s, noted=noted)
+            room_C, probe_C = (np.nan if (T := rooms.number(room[key])) is None else T
+                               for key in ("room_temp", "room_probe_temp"))
         except Exception:
             pass
     return box_C, box_duty, room_C, probe_C
@@ -67,7 +70,7 @@ def run(duration_s: float, interval_s: float, fake: bool | None = None,
     """One drift run; returns (the saved .npz, None if no frame was taken; how it stopped: "completed", "ctrl_c" or
     "error: ..."). Ctrl+C or an error stops the run and saves the frames so far. box_url: the box status URL (default:
     REAL_BOX url with the real devices, none with the fake ones; the room is read with the real devices only)."""
-    frames, rows, kind, stopped_by = [], [], "real", "completed"
+    frames, rows, kind, stopped_by, noted = [], [], "real", "completed", set()
     try:
         with SLM(fake, HARDWARE) as slm, Camera(fake, slm, HARDWARE) as camera:
             kind = "fake" if isinstance(slm, FakeSLM) else "real"
@@ -82,14 +85,14 @@ def run(duration_s: float, interval_s: float, fake: bool | None = None,
             while time.monotonic() - t0 < duration_s:
                 t_frame = time.monotonic()
                 frame = measure(slm, camera, reference)
-                box_C, box_duty, room_C, probe_C = box_and_room(box_reader, room_url, SETTINGS["read_timeout_s"])
+                box_C, box_duty, room_C, probe_C = box_and_room(box_reader, room_url, SETTINGS["read_timeout_s"],
+                                                                 noted)
                 frames.append(frame)
                 corr = float(np.corrcoef(frames[0].ravel(), frame.ravel())[0, 1])
                 rows.append([t_frame - t0, slm.temperature(), box_C, box_duty, room_C, probe_C, float(frame.mean()),
                              corr])
                 print(f"{rows[-1][0]:6.0f} s  corr {corr:.4f}  SLM {rows[-1][1]:.2f}  box {box_C:.2f}  "
-                      f"room {room_C:.2f} "
-                      f"(probe {probe_C:.2f})  mean {frame.mean():.1f}")
+                      f"room {rooms.text(room_C, probe_C)}  mean {frame.mean():.1f}")
                 time.sleep(max(0.0, interval_s - (time.monotonic() - t_frame)))
     except KeyboardInterrupt:
         stopped_by = "ctrl_c"
@@ -120,6 +123,15 @@ def self_test() -> None:
     from real_lab import stand_in
     global SETTINGS, measure
     real_measure = measure
+    for internal, probe in [(23.8, 21.3), (23.8, None), (None, 21.3)]:       # both sensors saved, a missing one as NaN
+        server, _, room_url = stand_in.start(22.4, 20.0, internal, probe)
+        try:
+            values = box_and_room(None, room_url, 2)[2:]
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert np.array_equal(values, np.array([internal, probe], dtype=float), equal_nan=True), values
+        print(f"room {rooms.text(*values)}")
     with tempfile.TemporaryDirectory() as tmp:
         SETTINGS = {**SETTINGS, "fake_out_dir": tmp}
         server, box_url, _ = stand_in.start(22.4, 20.0, 20.6, 21.3)

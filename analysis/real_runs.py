@@ -33,6 +33,7 @@ from matplotlib.patheffects import withStroke
 from agents.core.brain import rules_plan
 from analysis import plots
 from config import AGENT_LOOP, BASELINE
+from real_lab import room as rooms
 
 plt = plots.plt
 SETTINGS = {
@@ -83,7 +84,10 @@ def read_run(folder: Path, db: Path | None, number: int) -> dict:
     with open(folder / "steps.csv") as f:
         rows = list(csv.DictReader(f))
     steps = {key: np.array([float(r[key]) if r[key] else np.nan for r in rows])
-             for key in ("t_s", "eta", "slm_C", "box_C", "room_C")}
+             for key in ("t_s", "eta", "slm_C", "box_C", "room_C", "room_probe_C") if key in rows[0]}
+    # room_C is the internal sensor; the main one (REAL_BOX room_sensor) is shown, in runs from before 2026-12-25 the
+    # internal one, because their files have no other.
+    room_name, steps["room_main_C"] = rooms.curves(steps["room_C"], steps.get("room_probe_C"))[0]
     con = sqlite3.connect(f"file:{db or find_db(folder)}?mode=ro&immutable=1", uri=True)
     ids = con.execute("SELECT id FROM runs WHERE name = ?", (folder.name,)).fetchall()
     if len(ids) != 1:
@@ -96,7 +100,7 @@ def read_run(folder: Path, db: Path | None, number: int) -> dict:
     con.close()
 
     brain = summary["brain"]
-    run = {"name": folder.name, "label": f"Run {number} ({'rules' if brain == 'rules' else 'AI, ' + brain.capitalize()})",
+    run = {"name": folder.name, "room_name": room_name, "label": f"Run {number} ({'rules' if brain == 'rules' else 'AI, ' + brain.capitalize()})",
            "summary": summary, "steps": steps, "map_t": np.array([t for t, _ in maps]), "map_s": sum(d for _, d in maps),
            "check_t": np.array([c[0] for c in checks]), "check": np.array([c[1] for c in checks]),
            "check_s": sum(c[2] for c in checks)}
@@ -237,13 +241,20 @@ def plot_temperatures(runs: list[dict], path: Path) -> Path:
     with missed box readings is shaded in the box panel."""
     fig, axes = panels(3, 13, sharey=False)
     fig.suptitle("Temperatures over time (all three panels cover the same number of degrees)")
-    keys = [("slm_C", "SLM"), ("box_C", "box"), ("room_C", "room")]
-    ranges = {key: (min(np.nanmin(r["steps"][key]) for r in runs), max(np.nanmax(r["steps"][key]) for r in runs)) for key, _ in keys}
+    names = [r["room_name"] for r in runs]
+    keys = [("slm_C", "SLM"), ("box_C", "box"), ("room_main_C", names[0] if len(set(names)) == 1 else "room")]
+    if len(set(names)) > 1:
+        axes[2].set_title("room sensor: " + ", ".join(f"run {k + 1} {name[6:-1]}" for k, name in enumerate(names)), loc="left")
+    ranges = {}
+    for key, _ in keys:
+        values = np.concatenate([r["steps"][key] for r in runs])
+        values = values[np.isfinite(values)]                 # a sensor without any value: an empty panel
+        ranges[key] = (values.min(), values.max()) if values.size else (0.0, 0.0)
     half = max(hi - lo for lo, hi in ranges.values()) / 2 + SETTINGS["temperature_margin_C"]
     handles = [Line2D([], [], color=c, linewidth=3, label=r["label"]) for r, c in zip(runs, SETTINGS["colors"])]
     for ax, (key, name) in zip(axes, keys):
         for k, (run, color) in enumerate(zip(runs, SETTINGS["colors"])):
-            style = "--" if key == "room_C" and k else "-"       # the room is often equal in two runs: both stay visible
+            style = "--" if key == "room_main_C" and k else "-"       # the room is often equal in two runs: both stay visible
             ax.plot(run["steps"]["t_s"] / 60, run["steps"][key], style, color=color, linewidth=3)
         ax.set_ylim(sum(ranges[key]) / 2 - half, sum(ranges[key]) / 2 + half)
         ax.set_ylabel(f"{name} (°C)")
@@ -427,11 +438,13 @@ def self_test() -> None:
         state.commit()
         with open(folder / "steps.csv", "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["t_s", "eta", "slm_C", "box_C", "room_C"])
-            writer.writerows([t, 40 - t / 100, 29 + t / 6000, 23, "" if t < 300 else 20.8] for t in range(30, 601, 30))
+            writer.writerow(["t_s", "eta", "slm_C", "box_C", "room_C", "room_probe_C"])
+            writer.writerows([t, 40 - t / 100, 29 + t / 6000, 23, "" if t < 300 else 23.8, "" if t < 300 else 21.3]
+                             for t in range(30, 601, 30))
         (folder / "summary.json").write_text(json.dumps({"brain": "gemini", "ai_calls": 2, "ai_errors": 0}))
         out = Path(tmp) / "out"
         run = main([folder], out)[0]
+        assert run["steps"]["room_main_C"][-1] == {"probe": 21.3, "internal": 23.8}[rooms.main_sensor()]
         d = json.loads((out / "details.json").read_text(encoding="utf-8"))[0]
         assert d["ai_asked"] == 2 and d["ai_differs_from_rules"] == 1 and d["ai_asked_when_not_stale"] == 0
         assert not d["decisions_that_do_not_fit_the_limit"] and len(d["stale_decisions"][0]["refused"]) == 1

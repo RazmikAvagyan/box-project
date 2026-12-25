@@ -86,7 +86,8 @@ class Lab(ABC):
 
     @abstractmethod
     def get_temperature(self) -> dict:
-        """Thermometer in C: "kalman", "raw", "target" and "room" (None if unknown); never the true temperature."""
+        """Thermometer in C: "kalman", "raw", "target" and "room" (None if unknown); never the true temperature. The
+        real lab adds both of its room sensors ("room_internal", "room_probe") and the name of the main one ("room_sensor")."""
 
     @abstractmethod
     def get_status(self) -> dict:

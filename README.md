@@ -54,9 +54,10 @@ The recovered map is then tested by focusing light through the sample and under 
   - `hardware.py` — the real SLM (Meadowlark PCIe 1024 × 1024, SDK build 870, its wrapper DLL through ctypes with argtypes for every function) and camera (Alkeria Celera C5S-MP, a 2 × 2 polarization mosaic, `alkusb3`) as `SLM` and `Camera` context managers (open, show/grab, close; every SDK return checked, `HardwareError` with the SDK's message; always closed: SLM blank and `Delete_SDK`, camera acquisition off). `grab()` gives the raw 96 × 96 mosaic, `grab_intensity()` / `intensity()` the 48 × 48 mean of the four polarizer sub-images; `SLM.temperature()` reads the SLM temperature. The external trigger (`HARDWARE["trigger"]`, off by default) switches the SLM output pulse and the camera's frame-start trigger together. `fake=True`, or any machine that is not Windows, gives fake devices. Settings in `HARDWARE`; based on the lab PC's utils.py and config4.json and Meadowlark's Blink_SDK_example.py. `RealLab` uses it for its map methods.
   - `hardware_test.py` — SLM temperature, then a blank SLM and a phase ramp, one camera frame each; saves raw and intensity frames and their differences (PNG) and the arrays (.npz) in results/real_box/hardware_test/<date_time>/ (`--fake`: the fake devices, saved in results/hardware_test_fake/, not committed).
   - `focus_test.py` — does the real setup focus as the maps promise? Optics only (the box is never touched): grid 4 with `map_L_ratio` 8, 16, 24 and grid 8 with 8, 16 (24 with `--long`); each map: `check_map`, focus at points 0, 27, 63 (unclipped and clipped η), `check_map` again, timings; `--phase-scale 0.95` repeats grid 4 with the SLM phase scaled. Saves results.npz and a plot (η vs N with π/4 N, `check_map` vs `map_L_ratio`) in results/real_box/maps/focus_test/<date_time>/. Lab time, from about 20 ms per frame on the lab PC (2026-11-27) and L + about 450 frames per run: about 2–3 min by default, about 4–5 min with `--long --phase-scale 0.95` (the fake devices on the Mac: 3.4 min with `--phase-scale 0.95`).
-  - `drift.py` — stability of the real setup: the reference SLM image (bias grating) every 10 s for 10 min; correlation of each frame to the first, SLM, box and room temperatures (case sensor and probe); box read-only; saves results/real_box/stability/<date_time>.npz (`--fake` for the fake devices). `analysis/drift_runs.py` plots the runs of 2026-11-27.
+  - `drift.py` — stability of the real setup: the reference SLM image (bias grating) every 10 s for 10 min; correlation of each frame to the first, SLM, box and room temperatures (always both room sensors: internal and probe); box read-only; saves results/real_box/stability/<date_time>.npz (`--fake` for the fake devices). `analysis/drift_runs.py` plots the runs of 2026-11-27.
   - `device_lock.py` — one program at a time controls the real SLM, camera and box (see "The device lock" below); `lock_test.py` checks it with every such program, each as its own process, with stand-in devices only.
-  - `logger.py` — logs (read-only, GET requests only) the EDO thermostat (`/api/status`) every 2 s and the lab room (`biglab`) every 60 s to results/real_box/test_<date>_<time>.csv.
+  - `room.py` — which of the two room sensors is the main room temperature (see "The room temperature" below); its self-test covers both settings and missing values.
+  - `logger.py` — logs (read-only, GET requests only) the EDO thermostat (`/api/status`) every 2 s and the lab room (both sensors) every 60 s to results/real_box/test_<date>_<time>.csv.
   - `plot_test.py` — plots one logged CSV (box, target, room, probe, cooler power, target changes) as a PNG next to it.
 - `results/` — generated plots and data.
 
@@ -78,6 +79,7 @@ Install: `pip install -r requirements.txt` (numpy, matplotlib, and LangChain / L
     python -m agents.core.lab_api                   # self-test, a short lab story (no files)
     python -m agents.core.safe_lab                  # self-test of every permission and limit (stand-in lab)
     python -m agents.core.human                     # self-test of the human modes (scripted approvers, in-memory database)
+    python -m real_lab.room                         # self-test of the main room sensor (both settings, missing values)
     python -m real_lab.lab                          # self-test of RealLab with a stand-in web server (no network)
     python -m real_lab.hardware                     # self-test of the SLM / camera layer with the fake devices
     python -m real_lab.device_lock                  # self-test of the device lock (temporary lock file)
@@ -108,7 +110,7 @@ must never be committed; keys and addresses are never printed):
     GEMINI_API_KEY=      # Gemini, for the AI brain
     OPENAI_API_KEY=      # OpenAI, for the AI brain
     BOX_URL=             # the box status JSON on the lab network (real_lab/logger.py, real_lab/lab.py)
-    ROOM_URL=            # the room sensor JSON (the room temperature)
+    ROOM_URL=            # the room device's JSON (its two room temperatures)
 
 AI brain: fill in the key of the provider you use. Choose the brain with `AI_BRAIN["provider"]` in config.py (`"fake"` by default, needs no
 internet; `"rules"` gives the old rules notes).
@@ -149,6 +151,22 @@ Real box (the Mac must be on the lab Wi-Fi; set `BOX_URL` and `ROOM_URL` in `.en
   terminal the human answers y/n within `HUMAN["timeout_s"]` (no answer = refused, the lab keeps its state). Every
   proposal, approval and refusal is a note with the actor "human". The per-step focus photo, the thermometer reads and
   the monitor's map check are observations, not planned actions, so they do not wait.
+
+## The room temperature
+
+The room device gives two temperatures: an internal sensor in its case and an external probe on a cable, near the box.
+`REAL_BOX["room_sensor"]` in config.py says which one is the main room temperature on the real setup: `"probe"` (now) or
+`"internal"`. The target vs room check, the Temperature agent, the MCP server, the chatbot and the run programs all follow it.
+
+- **They differ:** on 2026-12-25 the probe read 21.3 °C and the internal sensor 23.8 °C. In November 2026 it was the other
+  way round: the probe read about 0.65 °C warmer.
+- **No value:** if the main sensor has no value, the room temperature is unknown. The other sensor is never used instead.
+- **Shown** with the other one in brackets: `room 21.30 (internal 23.80)`.
+- **Saved:** always both, under fixed names that do not depend on the setting: `room_C` / `room_temp` = internal,
+  `room_probe_C` / `room_probe_temp` = probe. Agent runs before 2026-12-25 have only `room_C`, so their plots show the
+  internal sensor and say so.
+- **Not affected:** the simulation. Its box model was fitted to the test of 2026-11-18 with the internal sensor
+  (`analysis/fit_real_box.py`): with the probe the fit needed an unphysical −3.2 W internal heat.
 
 ## The real AI test
 
