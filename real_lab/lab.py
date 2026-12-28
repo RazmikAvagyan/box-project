@@ -1,11 +1,16 @@
 """
 lab.py - RealLab: the real box behind the same interface as the simulated lab (agents.core.lab_api.Lab).
 
-The thermometer, the status, set_target, set_control, set_pid and set_duty talk to the box web API (REAL_BOX "url" =
+The thermometer, the status, set_target, set_control, set_mode, set_pid and set_duty talk to the box web API (REAL_BOX "url" =
 BOX_URL from .env, the status JSON; targets are POSTed as {"target": T} to REAL_BOX "target_path", PID gains as {"kp",
 "ki", "kd"} to "pid_path", manual cooler power as {"duty", "timeout_s"} to "output_path", on the same host). Writes only with BOX_WRITE=1 in .env (REAL_BOX read_only False), else ReadOnlyError.
-The box has no on/off endpoint: set_control(False) sets REAL_BOX "off_target_C" (above the box temperature, so the cooler
-stays idle, PWM 0) and keeps the last target; set_control(True) sets that target back. The room temperature comes from
+The box's own control: {"mode": "off" / "pid" / "pid_kalman"} to "mode_path". set_control(False) and set_mode("off") send "off"
+and duty -1, because the box goes on with a manual cooler power in every mode; the target stays. set_control(True) brings
+back the mode that set_control(False) of this same RealLab switched off; an "off" chosen in any other way stays
+(ControlOffError). The box remembers the mode over a restart. A box whose status has no "mode" (old firmware): set_mode
+is refused, and set_control(False) sets "off_target_C" (above the box temperature, so the cooler stays idle), (True) the
+last target. After a write the box is read again (confirm). A POST through the proxy on the Mac carries BOX_KEY from .env in the header
+KEY_HEADER; it goes only over https or to this computer and is never in a text. The room temperature comes from
 ROOM_URL (the room channel, read at most every room_interval_s): REAL_BOX room_sensor is the main one of its two sensors,
 both are in get_temperature().
 
@@ -27,24 +32,43 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import numpy as np
 
 from agents.core.lab_api import SETTINGS as SIM
 from agents.core.lab_api import Lab, LabError, ReadOnlyError
-from agents.core.safe_lab import duty_outside, pid_outside
+from agents.core.safe_lab import CONTROL_OFF, MODES, ControlOffError, duty_outside, pid_outside
 from config import HARDWARE, OPTICS, REAL_BOX, STATE
 from optics_simulation import ggs, metrics
 from optics_simulation import lab as optics
 from real_lab import device_lock, hardware
 from real_lab import room as rooms
 from real_lab.logger import SSL_CONTEXT, read_room
+
+
+KEY_HEADER = "X-Box-Key"
+GAINS = ("kp", "ki", "kd")
+OFF_AT_START = ('the box\'s own control is "off" (the box remembers it, also after a restart), so the box does not cool')
+
+
+def box_key(url: str) -> str:
+    """BOX_KEY from .env for a write to url, "" if there is none or it would travel unencrypted."""
+    key, address = os.environ.get("BOX_KEY", "").strip(), urlparse(url)
+    if key and not (key.isascii() and key.isprintable()):
+        raise LabError("BOX_KEY in .env has characters that a key can't have")       # never the key itself in a text
+    return key if address.scheme == "https" or address.hostname in ("127.0.0.1", "localhost") else ""
+
+
+def mode_at_start(box_url: str) -> str | None:
+    """The box's own control at the start of a program, one read: a word of MODES; None if the box does not say or answer."""
+    return RealLab(None, box_url=box_url, room_url="").read_status()["mode"] if box_url else None
 
 
 def camera_outputs(raw: np.ndarray, s: dict = HARDWARE) -> np.ndarray:
@@ -149,6 +173,7 @@ class RealLab(Lab):
         self.rng = np.random.default_rng(self.hw["pattern_seed"])
         self.ggs_rng = np.random.default_rng(self.hw["ggs_seed"])
         self.X_est = self.map_time = self.last_check = self.last_eta = self._background = None
+        self._frame = None                         # the last raw camera frame of _show_and_read
         self.last_focus = None                     # details of the last focus (eta, clipped eta, shutter, linearity)
         self._linearity, self._light_normal = {}, None   # per shutter divisor, once per session
         self._light_mask = None                    # reference pixels not clipped at the normal shutter (camera shape)
@@ -160,7 +185,8 @@ class RealLab(Lab):
         self.run_id = None if state is None else state.start_run(run_name, 0, {"box_url": "BOX_URL from .env"})
         self.last_row_t = -float("inf")
         self.temperature_age_s = None              # reading_age_s of the last get_temperature (later reads don't change it)
-        self.target = None                         # the last target set (restored by set_control(True))
+        self.target = None                         # the last target set (old firmware: restored by set_control(True))
+        self._mode_before = None                   # the mode that set_control(False) switched off
         self._box_reader = BoxReader(lambda: self._request(self.box_url), self.s["max_box_misses"],
                                      lambda text: self.note(text, level="warning"))
 
@@ -175,11 +201,15 @@ class RealLab(Lab):
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, headers={"User-Agent": self.s["user_agent"],
                                                                   "Content-Type": "application/json"})
+        if body is not None and box_key(url):
+            request.add_unredirected_header(KEY_HEADER, box_key(url))      # never sent on to another address
         try:
             with urllib.request.urlopen(request, timeout=self.s["timeout_s"], context=SSL_CONTEXT) as response:
                 text = response.read()
         except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise LabError(f"box request failed: {error}") from error
+            failure = LabError(f"box request failed: {error}")
+            failure.refused = 400 <= getattr(error, "code", 0) < 500      # HTTP 4xx: the command was surely not carried out
+            raise failure from error
         return json.loads(text) if text else {}
 
     def _box(self) -> dict:
@@ -258,14 +288,22 @@ class RealLab(Lab):
         return reading
 
     def get_status(self) -> dict:
-        """Time, filtered temperature, target, control and manual (None if the box does not say), duty; no map yet."""
+        """Time, filtered temperature, target, the box's own control, manual (None if the box does not say), duty; no map yet."""
         box = self._box()
         status = {"time_s": self.clock, "kalman": float(box["filtered"]), "target": float(box["target"]),
-                  "control": box.get("control"), "manual": box.get("manual"), "duty": int(box["duty"]),
+                  **self._own_control(box), "duty": int(box["duty"]),
                   "map_age_s": None if self.map_time is None else self.clock - self.map_time,
                   "last_check": self.last_check, "last_eta": self.last_eta}
         self._log("get_status")
         return status
+
+    @staticmethod
+    def _own_control(box: dict) -> dict:
+        """control, mode, manual, kp, ki, kd of a box JSON; None for what the box does not say."""
+        mode, manual = box.get("mode"), box.get("manual")
+        mode = mode if mode in MODES else None
+        return {"control": box.get("control") if mode is None else mode != "off", "mode": mode,
+                "manual": None if manual is None else bool(manual), **{k: finite(box.get(k)) for k in GAINS}}
 
     def read_status(self) -> dict:
         """The status for a panel that polls (BoxReader.peek: never counts as a miss, no note, no log line): the keys of
@@ -274,7 +312,7 @@ class RealLab(Lab):
         box, age, error = self._box_reader.peek()
         box = box or {}
         return {"time_s": self.clock, "kalman": finite(box.get("filtered")), "target": finite(box.get("target")),
-                "control": box.get("control"), "manual": box.get("manual"), "duty": finite(box.get("duty")),
+                **self._own_control(box), "duty": finite(box.get("duty")),
                 "map_age_s": None if self.map_time is None else self.clock - self.map_time,
                 "last_check": self.last_check, "last_eta": self.last_eta, "reading_age_s": age, "reading_error": error}
 
@@ -289,9 +327,38 @@ class RealLab(Lab):
         fake = hardware.use_fake(self.fake_hardware) if self._slm is None else isinstance(self._slm, hardware.FakeSLM)
         return {"optics_fake": fake, "box_read_only": bool(self.s["read_only"])}
 
-    def _post_target(self, T: float) -> None:
-        """POST {"target": T} to target_path."""
-        self._request(urljoin(self.box_url, self.s["target_path"]), {"target": T})
+    def _send(self, name: str, posts: list[tuple[str, dict]], wanted: dict) -> dict:
+        """POST each (path, body) once, then read the box again: confirm(wanted), with a warning note if the values are not
+        there. A lost answer is no failure if they are there; else, or if a POST was refused (HTTP 4xx), LabError."""
+        errors = []
+        for path, body in posts:
+            try:
+                self._request(urljoin(self.box_url, path), body)
+            except (LabError, ValueError) as error:       # ValueError: the answer was no JSON
+                errors.append(error)
+        for error in errors:
+            if getattr(error, "refused", False):
+                raise error
+        result = self.confirm(wanted)
+        if not result["confirmed"]:
+            shows = "the box did not answer the check" if result["read"] is None else f"the box shows {result['read']}"
+            text = f"{name} is not confirmed: sent {wanted}, {shows}"
+            if errors:
+                raise LabError(f"{text} ({errors[0]})") from errors[0]
+            self.note(text, level="warning")
+        return result
+
+    def _live_box(self, name: str) -> dict:
+        """The box JSON read just now; LabError if the box does not answer (nothing is sent on old values)."""
+        box, fresh = self._box_reader.read()
+        if not fresh:
+            raise LabError(f"box read failed, so {name} was not sent")
+        return box
+
+    def _switch_off(self, name: str) -> dict:
+        """Mode "off" and the end of manual cooler power, both checked."""
+        return self._send(name, [(self.s["mode_path"], {"mode": "off"}),
+                                 (self.s["output_path"], {"duty": -1, "timeout_s": 10})], {"mode": "off", "manual": False})
 
     def take_devices(self) -> None:
         """Take the device lock until close(); device_lock.DevicesInUse if another program controls the real devices."""
@@ -305,19 +372,56 @@ class RealLab(Lab):
         if device_lock.real_box(self.box_url):
             self.take_devices()
 
-    def set_target(self, T: float) -> None:
-        """New box target in C (POST to target_path); remembered for set_control(True). Refused if read-only."""
+    def set_target(self, T: float) -> dict:
+        """New box target in C (POST to target_path). Refused if read-only. Returns confirm()."""
         self._writable(f"set_target({T:g})")
-        self._post_target(T)
+        result = self._send("set_target", [(self.s["target_path"], {"target": T})], {"target": T})
         self.target = T
         self._log(f"set_target {T:g}")
         self._record(self.clock, "set_target", {"T": T}, None)
+        return result
 
-    def set_control(self, on: bool) -> None:
-        """Control off: target off_target_C (the cooler stays idle), the last target is kept; on: the last target back.
-        Without a known target (none set and the box already at off_target_C) switching on raises LabError. Refused
-        if the box is read-only."""
+    def set_control(self, on: bool) -> dict:
+        """The box's own control off (also manual cooler power), or on again in the mode before; on after an "off" that was
+        chosen in another way: ControlOffError. Refused if the box is read-only. Returns confirm()."""
         self._writable(f"set_control({on})")
+        mode = self._own_control(self._live_box("set_control"))["mode"]
+        if mode is None:
+            result = self._set_control_by_target(on)
+        elif not on:
+            if mode != "off":
+                self._mode_before = mode
+            result = self._switch_off("set_control off")
+        elif mode != "off":
+            result, self._mode_before = {"confirmed": True, "read": {"mode": mode}}, None      # it is on already
+        elif self._mode_before is None:
+            raise ControlOffError(CONTROL_OFF)
+        else:
+            before = self._mode_before
+            result = self._send("set_control on", [(self.s["mode_path"], {"mode": before})], {"mode": before})
+            self._mode_before = None
+        self._log(f"set_control {'on' if on else 'off'}")
+        self._record(self.clock, "set_control", {"on": on}, None)
+        return result
+
+    def set_mode(self, mode: str) -> dict:
+        """The box's own control (POST {"mode"} to mode_path, once): "off" (also ends manual cooler power), "pid" or
+        "pid_kalman". LabError if the box's status has no "mode". Refused if read-only. Returns confirm()."""
+        self._writable(f"set_mode({mode})")
+        if mode not in MODES:
+            raise ValueError(f"set_mode: unknown mode {mode!r}, expected one of {MODES}")
+        if self._own_control(self._live_box("set_mode"))["mode"] is None:
+            raise LabError("the box's status has no control mode (old firmware), so set_mode was not sent")
+        self._mode_before = None                   # from here on it is a person's choice
+        result = self._switch_off("set_mode off") if mode == "off" else \
+            self._send("set_mode", [(self.s["mode_path"], {"mode": mode})], {"mode": mode})
+        self._log(f"set_mode {mode}")
+        self._record(self.clock, "set_mode", {"mode": mode}, None)
+        return result
+
+    def _set_control_by_target(self, on: bool) -> dict:
+        """set_control for a box without modes: off = target off_target_C, the last target is kept; on = the last target
+        back, LabError if none is known (none set and the box already at off_target_C)."""
         if self.target is None:
             current = float(self._box()["target"])
             if current != self.s["off_target_C"]:
@@ -325,26 +429,28 @@ class RealLab(Lab):
         if on:
             if self.target is None:
                 raise LabError("control on: no target to restore (the box is at the off target); set_target first")
-            self._post_target(self.target)
-        else:
-            self._post_target(self.s["off_target_C"])
-        self._log(f"set_control {'on' if on else 'off'}")
-        self._record(self.clock, "set_control", {"on": on}, None)
+        T = self.target if on else self.s["off_target_C"]
+        posts, wanted = [(self.s["target_path"], {"target": T})], {"target": T}
+        if not on and self._box().get("manual"):
+            posts.append((self.s["output_path"], {"duty": -1, "timeout_s": 10}))
+            wanted["manual"] = False
+        return self._send("set_control", posts, wanted)
 
-    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+    def set_pid(self, kp: float, ki: float, kd: float) -> dict:
         """New PID gains of the box (POST {"kp", "ki", "kd"} to pid_path, never retried). Refused if read-only;
-        ValueError if a gain is outside LAB_LIMITS pid_limits."""
+        ValueError if a gain is outside LAB_LIMITS pid_limits. Returns confirm()."""
         self._writable(f"set_pid({kp:g}, {ki:g}, {kd:g})")
         if pid_outside(kp, ki, kd):
             raise ValueError(f"set_pid: {pid_outside(kp, ki, kd)}")
-        gains = {"kp": kp, "ki": ki, "kd": kd}
-        self._request(urljoin(self.box_url, self.s["pid_path"]), gains)
+        gains = {"kp": float(kp), "ki": float(ki), "kd": float(kd)}
+        result = self._send("set_pid", [(self.s["pid_path"], gains)], gains)
         self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
         self._record(self.clock, "set_pid", gains, None)
+        return result
 
     def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
         """Manual cooler power (POST {"duty", "timeout_s"} to output_path, never retried): the box holds duty for
-        timeout_s, then its own PID takes over; -1 cancels manual mode. Refused if read-only; ValueError outside
+        timeout_s, then its own control takes over; -1 cancels manual mode. Refused if read-only; ValueError outside
         LAB_LIMITS duty_limits / timeout_limits. Returns the box's JSON answer."""
         self._writable(f"set_duty({duty!r}, {timeout_s:g})")
         if duty_outside(duty, timeout_s):
@@ -415,6 +521,7 @@ class RealLab(Lab):
             values = optics.phase_to_gray(phase, levels).reshape(grid, grid)
             raw = hardware.measure(self._slm, self._camera, hardware.slm_frame(values, self.hw))
             I[k], saturated[k] = camera_outputs(raw, self.hw), np.mean(raw >= 255)
+            self._frame = raw
         return I, saturated
 
     def _need_map(self) -> None:
@@ -491,6 +598,17 @@ class RealLab(Lab):
             self._linearity[divisor] = (abs(ratio * divisor - 1) <= self.hw["linearity_tolerance"], ratio * divisor, dark)
         return self._linearity[divisor]
 
+    def _focus_image(self, point: int, divisor: int) -> dict | None:
+        """last_focus_image from the frame just taken: the 48 x 48 sub-image the outputs come from (camera_outputs), with
+        the pixel of the point. None if that fails: the picture is only for looking and must never stop a focus."""
+        try:
+            row, col = (int(i) * self.hw["output_stride"] for i in divmod(point, self.hw["out_grid"]))
+            values = hardware.channel(self._frame, self.hw["polarization_channel"]).copy()
+            return {"point": point, "values": values, "row": row, "col": col, "divisor": divisor}
+        except Exception as error:
+            self._log(f"no focus picture ({type(error).__name__})")
+            return None
+
     def focus(self, point: int) -> float:
         """Focus on camera point `point` with the map; returns eta = I[point] / background, the background being the
         mean output over focus_n_background random patterns at the normal shutter (once per map). A focus pixel at 255
@@ -500,6 +618,7 @@ class RealLab(Lab):
         is a lower bound (warning note). The normal shutter is restored. Details in last_focus: the clipped eta, the
         final raw count, divisor, dark level, linearity (ratio x divisor) and the unclipped eta, also for a lower bound."""
         self._need_map()
+        self.last_focus_image = None
         t_start = self.clock
         self.open_hardware()
         if self._background is None:
@@ -507,6 +626,7 @@ class RealLab(Lab):
             self._background = float(I_background.mean())
         E_focus = metrics.focus_pattern(self.X_est, point, quantize=True, levels=self.hw["slm_phase_levels"])
         count = float(self._show_and_read(E_focus)[0][0, point])
+        image = self._focus_image(point, 1)
         normal = self._camera.s["shutter"]
         details = {"eta_clipped": count / self._background, "shutter": normal, "divisor": 1, "linear": None,
                    "linearity": None, "dark": None, "lower_bound": False, "count": count}
@@ -518,6 +638,7 @@ class RealLab(Lab):
                 for divisor in self.hw["focus_shutter_divisors"]:
                     hardware.set_exposure(self._slm, self._camera, max(1, round(normal / divisor)))
                     count = float(self._show_and_read(E_focus)[0][0, point])
+                    image = self._focus_image(point, divisor)
                     details.update(shutter=self._camera.shutter, divisor=divisor)
                     if count < self.hw["focus_max_count"]:
                         break
@@ -537,7 +658,7 @@ class RealLab(Lab):
                           "is a lower bound", level="warning")
             else:
                 eta = unclipped
-        self.last_eta = float(eta)
+        self.last_eta, self.last_focus_image = float(eta), image
         self.last_focus = {"eta": self.last_eta, **details}
         self._log(f"focus {point} eta {self.last_eta:.1f} (clipped {details['eta_clipped']:.1f}, shutter / "
                   f"{details['divisor']})")
@@ -590,8 +711,8 @@ if __name__ == "__main__":
                 self.send_response(404)                             # no other write path we use
                 self.end_headers()
                 return
-            if self.path == REAL_BOX["target_path"]:
-                box["target"] = body["target"]
+            if self.path in (REAL_BOX["target_path"], REAL_BOX["pid_path"]):
+                box.update(body)
             if self.path == REAL_BOX["output_path"]:
                 box["manual"] = body["duty"] != -1
                 box["duty"] = body["duty"] if box["manual"] else 412
@@ -819,6 +940,32 @@ if __name__ == "__main__":
                 assert check > 0.5 and (eta is None or eta > 1)
                 assert optic._slm is not None
                 if grid == 4:
+                    # The picture is the focus's own frame, and the point's pixel in it has the count of the brightness.
+                    seen = optic.last_focus_image
+                    assert seen["values"].shape == (48, 48) and seen["divisor"] == optic.last_focus["divisor"]
+                    assert seen["values"][seen["row"], seen["col"]] == optic.last_focus["count"]
+                    # One bright spot on a fake camera image: the picture shows it at the pixel named for the point
+                    # (corners, and 10 / 17, which swap if rows and columns are mixed up).
+                    grab, n_frames = optic._camera.grab, []
+                    for point in (0, 7, 10, 17, 27, 56, 63):
+                        for y, x in np.ndindex(96, 96):
+                            spot = np.zeros((96, 96), dtype=np.float32)
+                            spot[y, x] = 200.0
+                            if camera_outputs(spot, optic.hw)[point] == 200:
+                                break
+                        optic._camera.grab = lambda spot=spot: n_frames.append(1) or spot + 5
+                        optic.focus(point)
+                        seen = optic.last_focus_image
+                        assert np.unravel_index(seen["values"].argmax(), (48, 48)) == (seen["row"], seen["col"]) == (y // 2, x // 2)
+                    assert len(n_frames) == 7, "one photo per focus, none extra for the picture"
+                    channel, hardware.channel = hardware.channel, None
+                    try:                            # a picture that can't be made: the focus goes on
+                        camera_outputs_before, globals()["camera_outputs"] = camera_outputs, lambda raw, s: np.full(64, 50.0)
+                        assert optic.focus(3) > 0 and optic.last_focus_image is None
+                    finally:
+                        hardware.channel, globals()["camera_outputs"] = channel, camera_outputs_before
+                    optic._camera.grab = grab
+                    optic.focus(9)
                     # The fake focus pixel clips at 255: retaken at a lower shutter, linear, the normal shutter restored.
                     f = optic.last_focus
                     assert f["divisor"] > 1 and f["linear"] and not f["lower_bound"] and eta > f["eta_clipped"]
@@ -849,4 +996,99 @@ if __name__ == "__main__":
             print(f"dark camera: {error}")
             assert "no light on the camera" in str(error)
         dark.close()
+    # The box's own control on the stand-in with modes: every write is read back; off also ends manual cooler power.
+    from real_lab import stand_in
+    server, box_url, _ = stand_in.start(20.4, 20.0, 23.0, 21.3, writable=True)
+    paths = lambda: [path.rsplit("/", 1)[1] for path, _ in server.posts]
+    state = LabState(":memory:")
+    new = lambda **more: RealLab(state, "own_control", box_url=box_url, room_url="", settings={"read_only": False, "timeout_s": 0.5, **more})
+    own = new()
+    status = own.get_status()
+    assert (status["mode"], status["control"], status["manual"], status["kp"], status["ki"], status["kd"]) == \
+        ("pid_kalman", True, False, 200.0, 4.0, 40.0) and own.read_status()["mode"] == "pid_kalman" == mode_at_start(box_url)
+    assert own.set_mode("pid") == {"confirmed": True, "read": {"mode": "pid"}} and paths() == ["mode"]
+    for off in (lambda: own.set_control(False), lambda: own.set_mode("off")):
+        own.set_duty(300, 30)
+        server.posts.clear()
+        assert off() == {"confirmed": True, "read": {"mode": "off", "manual": False}} and paths() == ["mode", "output"]
+        assert own.get_status()["target"] == 20.0 and own.get_status()["control"] is False
+        server.posts.clear()
+        if own._mode_before:
+            assert own.set_control(True)["confirmed"] and server.posts == [(REAL_BOX["mode_path"], {"mode": "pid"})]
+    for lab_ in (own, new()):                       # also a new program: the box remembers "off"
+        try:
+            lab_.set_control(True)
+            raise AssertionError("a chosen off must stay")
+        except ControlOffError:
+            assert server.posts == [] and mode_at_start(box_url) == "off"
+    print("set_control(True) after a chosen off: refused, nothing sent, also in a new program")
+    assert own.set_mode("pid_kalman")["confirmed"] and own.set_control(True)["confirmed"]
+
+    # A value that did not change, a lost answer (the command is sent once) and a refused POST.
+    writes = [("set_target", (19.0,), "set"), ("set_mode", ("pid",), "mode"), ("set_pid", (300.0, 4.0, 40.0), "pid"),
+              ("set_mode", ("off",), "mode")]
+    for name, args, path in writes:
+        server.posts.clear()
+        server.ignore = True
+        result = getattr(own, name)(*args)
+        server.ignore, server.lose = False, True
+        assert result["confirmed"] is False and paths().count(path) == 1, (name, result)
+        note = state.query("SELECT text FROM notes WHERE level = 'warning' ORDER BY rowid DESC LIMIT 1")[0]["text"]
+        assert "is not confirmed: sent" in note and "the box shows" in note
+        server.posts.clear()
+        assert getattr(own, name)(*args)["confirmed"] and paths().count(path) == 1, "the answer was lost, the value is there"
+        server.lose = False
+    print(f"did not change: {note}")
+    server.ignore = server.lose = True
+    try:
+        own.set_target(18.0)
+        raise AssertionError("a lost answer without the new value must raise")
+    except LabError as error:
+        print(f"lost: {error}")
+        assert "is not confirmed" in str(error)
+    server.ignore = server.lose = False
+
+    # The key of the proxy: from the environment, only with a POST, only over https or to this computer, never in a text.
+    old_key, key = os.environ.pop("BOX_KEY", None), "test-key-0123456789-0123456789-abcdef"
+    server.key = key
+    try:
+        for value in (None, "wrong-key", key):
+            if value:
+                os.environ["BOX_KEY"] = value
+            server.posts.clear()
+            try:
+                assert own.set_target(19.5)["confirmed"] and value == key
+            except LabError as error:
+                assert "403" in str(error) and value != key and server.posts == [], error
+                assert "wrong-key" not in str(error)
+        assert box_key("https://box.example/api") == key and box_key("http://box.example/api") == ""
+        assert key not in " ".join(own.get_log()) + str([dict(r) for r in state.query("SELECT * FROM notes")]) + str(own.s)
+        assert server.get_keys == set(), "a read carries no key"
+        os.environ["BOX_KEY"] = "bad\nkey"
+        try:
+            own.set_target(19.0)
+            raise AssertionError("a key with a line break must be refused")
+        except LabError as error:
+            assert "bad" not in str(error)
+    finally:
+        os.environ.pop("BOX_KEY", None)
+        if old_key is not None:
+            os.environ["BOX_KEY"] = old_key
+    print("BOX_KEY: missing or wrong refused (403), right accepted, never in a text")
+    server.shutdown()
+    server.server_close()
+
+    # A box without modes: set_mode is refused with the reason, nothing is sent.
+    server, box_url, _ = stand_in.start(20.4, 20.0, 23.0, 21.3, writable=True, mode=None)
+    old = new()
+    try:
+        old.set_mode("off")
+        raise AssertionError("a box without modes must refuse set_mode")
+    except LabError as error:
+        print(f"old firmware: {error}")
+    assert server.posts == [] and old.get_status()["mode"] is None
+    old.set_duty(300, 30)
+    assert old.set_control(False)["read"] == {"target": REAL_BOX["off_target_C"], "manual": False}
+    server.shutdown()
+    server.server_close()
     print("real_lab/lab.py self-test passed (stand-in web server and fake hardware only)")

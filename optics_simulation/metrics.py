@@ -69,7 +69,7 @@ def focus_test(
     Input: fake_lab (holds X_true, N x M), X_est (N, M);
            targets: camera indices, None = all M points.
     Returns: dict with "eta" (array, one per target), "eta_mean", "eta_theory",
-             "ratio" (eta_mean / eta_theory), "background" (float).
+             "ratio" (eta_mean / eta_theory), "background" (float), "I_out" (camera values of the last focus, (M,)).
     """
     if targets is None:
         targets = list(range(fake_lab.M))
@@ -90,6 +90,7 @@ def focus_test(
         "eta_theory": eta_theory,
         "ratio": float(eta.mean()) / eta_theory,
         "background": background,
+        "I_out": I_out[0],
     }
 
 

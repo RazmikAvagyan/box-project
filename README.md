@@ -48,7 +48,7 @@ The recovered map is then tested by focusing light through the sample and under 
   Stale rule (`AGENT_LOOP["use_fresh_level"]`, on by default, for the basic and the full Map agent): the "fresh level" is the median verify check of the last `fresh_n` new maps (until then `BASELINE["check_threshold"]`); the map is stale below `stale_share` × fresh level. If a new map does not verify at least `min_gain` better than the check before it, the agent waits twice as long before the next re-measure (up to `max_backoff_s`, note "map stale but a new map would not be better, backing off <s> s"); a map that helps resets the wait. The predictor skips a check only above this stale limit + margin, and the AI prompt gets the stale limit, fresh level and back-off.
   The `agents.map_agent.loop` self-test compares never / rules / basic / full Map agent with the fixed 0.8 rule and with the fresh level, each with the box PID of today (THERMOSTAT, Kp 200, Ki 4) and with the refined PID from the tuning (`PID_TUNING["refined"]`, Kp 3000, Ki 0.36), passed only as an override (`box_settings`) for those runs.
 - `mcp_server/` — `server.py`, the MCP server of the lab (see "The MCP server" below).
-- `chatbot/` — a local chat page to talk to the lab (see "The chatbot" below): `server.py` (the page's backend), `labs.py` (the simulated and the real lab, the check before a switch), `models.py` (the AI menu), `wording.py` (every text), `page.html`.
+- `chatbot/` — a local chat page to talk to the lab (see "The chatbot" below): `server.py` (the page's backend), `labs.py` (the simulated and the real lab, the check before a switch), `models.py` (the AI menu), `picture.py` (the focus picture as a small PNG), `wording.py` (every text), `page.html`.
 - `real_lab/` — the real box:
   - `lab.py` — `RealLab`, the real box behind the same lab interface: thermometer, status, target and control through the box web API (`BOX_URL`), the room from `ROOM_URL`, the wall clock for `wait`; `measure_map`, `check_map` and `focus` use the real SLM and camera through `hardware.py` (opened on the first optics call, closed with `close()`): N = `slm_macro_grid`² inputs shown with the lab's encoding, M = `out_grid`² outputs (`camera_outputs`: single pixels of one polarization channel, the 0° sub-image `raw[1::2, 1::2]`, every 6th pixel → 8 × 8; each output must be one field, since GGS fits one field per output: on the lab PC single 0° pixels gave check_map 0.82, the four-polarization average 0.37 and a 6 × 6 block mean 0.05), phase ↔ gray with 256 levels (the SLM's LUT; `slm_phase_scale` to test another scale), L = `map_L_ratio` · N patterns (default 8), the simulation's GGS and checks, wall-clock lab times, and each map saved to `results/real_box/maps/`. `focus` measures η without clipping: a focus pixel at 255 is retaken at a shorter shutter (`focus_shutter_divisors`) until it is below `focus_max_count`, the camera's linearity at that shutter is checked once per session (dark-subtracted reference light), and the normal shutter is restored; the clipped η is kept in `last_focus` for comparison (on 2026-11-27 the measured η sat exactly on the clipping limit 255 / mean output). Its self-test uses a stand-in web server on 127.0.0.1 and never contacts the box.
   - `hardware.py` — the real SLM (Meadowlark PCIe 1024 × 1024, SDK build 870, its wrapper DLL through ctypes with argtypes for every function) and camera (Alkeria Celera C5S-MP, a 2 × 2 polarization mosaic, `alkusb3`) as `SLM` and `Camera` context managers (open, show/grab, close; every SDK return checked, `HardwareError` with the SDK's message; always closed: SLM blank and `Delete_SDK`, camera acquisition off). `grab()` gives the raw 96 × 96 mosaic, `grab_intensity()` / `intensity()` the 48 × 48 mean of the four polarizer sub-images; `SLM.temperature()` reads the SLM temperature. The external trigger (`HARDWARE["trigger"]`, off by default) switches the SLM output pulse and the camera's frame-start trigger together. `fake=True`, or any machine that is not Windows, gives fake devices. Settings in `HARDWARE`; based on the lab PC's utils.py and config4.json and Meadowlark's Blink_SDK_example.py. `RealLab` uses it for its map methods.
@@ -87,7 +87,7 @@ Install: `pip install -r requirements.txt` (numpy, matplotlib, and LangChain / L
     python -m mcp_server.server --test              # MCP server self-test: every tool in-process, simulated lab, no network
     python -m chatbot.server                        # the chat page, http://127.0.0.1:8765/
     python -m chatbot.server --test                 # chatbot self-test: simulated lab, stand-in devices, scripted model
-    python -m chatbot.labs                          # self-tests of the chatbot's parts, also chatbot.models and chatbot.wording
+    python -m chatbot.labs                          # self-tests of the chatbot's parts, also chatbot.models, chatbot.wording and chatbot.picture
     python -m agents.team.scenario                  # 2-hour scenario without operator, writes results/scenario/
     python -m agents.team.baseline                  # fixed-rule operator vs. doing nothing, writes results/baseline/ and results/lab_state.sqlite
     python -m agents.core.state                     # self-test of the lab database (temporary file)
@@ -133,9 +133,17 @@ Real box (the Mac must be on the lab Wi-Fi; set `BOX_URL` and `ROOM_URL` in `.en
   interface, so the same agents can run on either. The true temperature exists only on the simulated lab, through
   `truth()` (for plots and summaries, never for decisions); on the real lab it is None and the plots leave that line out.
   The box web API takes a new target as POST `/api/set` `{"target": T}` (`REAL_BOX["target_path"]`, checked on the box
-  web page on 2026-11-26). It has no on/off switch, so `set_control(False)` sets `REAL_BOX["off_target_C"]` (30 °C,
-  above the box temperature: the cooler stays idle) and keeps the last target, and `set_control(True)` sets it back.
-  The PID gains (`/api/pid`) are never written.
+  web page on 2026-11-26).
+- **The box's own control.** `set_mode("off" | "pid" | "pid_kalman")` (POST `/api/mode`) and `set_pid(kp, ki, kd)` (POST
+  `/api/pid`), only for the operator role. "pid" works on the raw temperature, "pid_kalman" on the filtered one. The box keeps
+  mode, target and PID values, also after a restart. A hold (`start_hold`) is something else: a controller on the PC with its
+  own PID values. "off" also ends manual cooler power. `set_control(False)` uses the same "off", the target stays;
+  `set_control(True)` brings the old mode back, but never after a person chose "off" (the agents then note it once and go
+  on). A box without a mode in its status (old firmware): `set_mode` is refused, `set_control(False)` sets
+  `REAL_BOX["off_target_C"]`. `real_run` does not start while the box's control is "off" (`--no_cooling` starts anyway);
+  `drift` and `cooler_controller` only show a note.
+- **After every write** the box is read again (at most `REAL_BOX["confirm_reads"]` times) and the answer says if the new value
+  is really there. A command is never sent twice.
 - **Permissions in one place.** Every agent reaches the lab through `SafeLab(lab, actor)`: the Map agent may wait, read,
   measure_map, check_map and focus; the Temperature agent may wait, read and switch the control on (never off); the
   operator may do everything. For everyone, the target stays within `LAB_LIMITS["target_min_C"]` .. `["target_max_C"]`
@@ -203,7 +211,8 @@ The simulated lab runs the PID `MCP["pid"]`: `"real"` (default, PID 200/4 as on 
 such as `"refined"` (PID 3000/0.36); the real lab ignores it.
 
 - **Lab tools:** `get_temperature`, `get_status`, `get_log(last_n)`, `wait(seconds)` (at most `MCP["max_wait_s"]`,
-  600 s), `set_target(T)`, `set_control(on)`, `measure_map`, `check_map`, `focus(point)`. Every one goes through
+  600 s), `set_target(T)`, `set_control(on)`, `set_mode(mode)`, `set_pid(kp, ki, kd)` (give only the values to change), `measure_map`,
+  `check_map`, `focus(point)`. Every one goes through
   `SafeLab` with the actor "mcp" and the role `MCP["role"]` (default "operator"): the same permissions, limits
   (target 15–30 °C, focus point inside the camera) and target vs room warning as for the agents. A refusal comes back
   as a clear error text. With `HUMAN["mode"]` "approve_big" or "suggest" the server asks y/n on its own terminal before
@@ -257,8 +266,25 @@ ask for an action ("hold 19.5 for 10 minutes"). Start it and open http://127.0.0
   keyword commands.
 - **Simulated and Real lab:** the page always starts with the simulated lab. Only the switch on the page changes the
   lab, never the AI: it first checks the box and the devices (read only), then asks for confirmation. Each switch
-  starts a new session. If a real device is lost, the page says so and never shows simulated values instead. The laser is
-  switched by hand. **The Real lab has not been tested on real devices yet**, only with stand-ins.
+  starts a new session. If a real device is lost, the page says so and never shows simulated values instead. The laser: see
+  "The laser" below. **The Real lab has not been tested on real devices yet**, only with stand-ins.
+- **The page:** chats on the left, the chat in the middle, the lab's status on the right; both sides can be closed with the small
+  buttons beside the title. In a narrow window they close by themselves and open over the chat, never over "Laser off". With the
+  status closed, a waiting card and "Stop hold" are shown above the message box. Dark at first; the switch for dark and light
+  is at the bottom left. The browser remembers these choices.
+- **Temperature graph** (status panel): box temperature and target of the last 30 minutes, only from the readings the page gets
+  anyway; a missing reading is a gap, also the time when no page is open. In the simulated lab: simulated time, also with the
+  thermometer rows that the simulated lab writes during an action.
+- **Focus picture:** the card of a focus shows the camera picture that this focus took itself, with a circle around the point
+  (real lab 48 x 48 pixels; the simulated camera has only 64 points, so 8 x 8 squares). Its brightness is scaled for display;
+  the number on the card is the measured one. It is saved in the chat and deleted with it.
+- **Saved chats:** the list on the left: open, "+ New chat", rename and delete in the "..." menu. It is grouped as Today,
+  Yesterday and one group per older day with its date ("26 December", with the year if it is not this one). Every message is saved at
+  once in `results/chatbot/chats.sqlite` on this computer (not in git), without keys and addresses from `.env`. A chat belongs
+  to one lab: in the other lab you can only read it. Opening a chat never switches the lab and never starts anything; cards
+  that were still waiting are "expired". A running action or hold goes on and its result goes into its own chat; Laser off and
+  Stop hold work in every chat. The AI sees only the open chat. Deleting a chat does not delete the action log or the lab
+  database. A broken file is kept as `chats_broken_...sqlite` and a new one is started.
 - Settings: `CHATBOT` in config.py. Actions are logged in `results/chatbot/actions.jsonl`.
 
 ## The device lock
@@ -278,10 +304,18 @@ it. tm_engineering is a folder of scripts and notebooks, not one program: a scri
 **a notebook is not**, and neither is `python main.py` started inside the folder (no folder name in its command line). So
 the page always asks you to close Blink and any other lab software first.
 
+## Writing to the box through the Mac
+
+The lab PC reaches the box through a small program on the Mac (`~/box_proxy.py`, not in git) and ngrok. Reading is open.
+Writing (POST) needs a secret key: the Mac has it in `~/.box_key` (readable only by its owner), the lab PC as `BOX_KEY` in
+`.env`, together with `BOX_WRITE=1`. Without the key file on the Mac the proxy is read-only; a missing or wrong key gets 403.
+`real_lab/lab.py` sends the key only with a POST and only over https or to the same computer, never in a text or a log.
+
 ## The laser
 
 `real_lab/laser.py` switches the lab laser (Class 4, 532 nm) on and off from the lab PC. Only a person may use it: agents,
-the chatbot and the run programs never do, and its self-test checks this.
+the MCP server and the run programs never do, and its self-test checks this. The one exception is the laser switch of the chat
+page (`chatbot/laser.py`), also only for a person; the AI has no laser tool.
 
     python -m real_lab.laser on      # asks first; only a typed "yes" sends the command
     python -m real_lab.laser off     # works at once, no question
@@ -289,6 +323,16 @@ the chatbot and the run programs never do, and its self-test checks this.
 
 Wear goggles. The program cannot read the laser's state: "command sent" does not prove that the laser is on or off, so
 check it yourself. If sending fails, the laser may still be ON: switch it off by hand. Settings: `LASER` in config.py.
+
+On the chat page (real lab only):
+
+- **On:** write "Turn on the laser". A card with a tick box appears; Approve works only with the tick, for 60 s. Nothing else
+  switches it on: no "yes" in the chat, no AI.
+- **Off:** the button "Laser off", or write "laser off" (also "turn the laser off", "switch off the laser now", ...). It works at
+  once, also during a map, a hold or an AI answer, and cancels a waiting card. It takes about 2 s, because the port needs time.
+- The page shows the last command ("Last laser command: on, 18:20 (check it yourself)"), after a restart "unknown". It reminds
+  you when you switch to the simulated lab or close the chatbot after "on". The program can't switch the laser off if it is
+  killed or the computer fails: the switch at the laser itself is the only sure one.
 
 ## Settings for the plots and the sample
 

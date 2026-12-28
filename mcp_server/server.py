@@ -7,12 +7,13 @@ actions and wait; its PID from MCP["pid"]) or "real" (real_lab.lab.RealLab, need
 MCP["role"]) and calls only SafeLab's methods: the permissions, hard limits and target vs room warning of
 agents/core/safe_lab.py apply to every call, and the raw lab is never reachable.
 
-Lab tools: get_temperature, get_status, get_log, wait (at most MCP max_wait_s), set_target, set_control, measure_map,
-check_map, focus, set_duty (one manual cooler power, then the box PID again after timeout_s).
+Lab tools: get_temperature, get_status, get_log, wait (at most MCP max_wait_s), set_target, set_control, set_mode and set_pid
+(the box's own control: off / pid / pid_kalman, and its gains), measure_map, check_map, focus, set_duty (one manual cooler
+power, then the box's own control again after timeout_s). After a write the box is read again: "confirmed" in the result.
 Cooler hold tools: start_hold (agents.core.cooler_controller.run_hold in a background thread: the PC controller sets
 the cooler duty every few seconds; MCP min_hold_s .. max_hold_s; one hold at a time), hold_status, stop_hold (the hold
 sends set_duty(-1), so the box's own PID takes over, before the tool returns). While a hold runs, every lab action tool
-(wait, set_target, set_control, measure_map, check_map, focus, set_duty, start_hold) is refused; the read tools stay.
+(wait, set_target, set_control, set_mode, set_pid, measure_map, check_map, focus, set_duty, start_hold) is refused; the read tools stay.
 The hold thread and the tools share one lock around every lab and database call (the lab is not thread safe). When the
 server ends (client gone, SIGTERM / SIGHUP) the hold is stopped and cancels manual mode; the box's own set_duty timeout
 is the last safety. HUMAN["mode"] applies as for the agents: "approve_big" / "suggest" ask y/n on the terminal the server
@@ -41,6 +42,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from agents.core.cooler_controller import PidKalmanController, run_hold
 from agents.core.human import Human
+from agents.core.lab_api import LabError
 from agents.core.safe_lab import SafeLab, target_vs_room
 from agents.core.state import LabState
 from config import CONTROLLER, HUMAN, STATE, THERMOSTAT
@@ -115,11 +117,12 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
     CSV logs."""
     server = MCPServer("box-lab", instructions=(
         "A temperature-controlled box with a scattering sample, an SLM and a camera (simulated unless configured "
-        "otherwise). Read the thermometer and status, wait, set the box target or control, set one manual cooler power "
-        "(set_duty), measure/check the transmission map and focus; read past runs, their analyst findings, the "
+        "otherwise). Read the thermometer and status, wait, set the box target, the box's own control (set_mode: off, pid, "
+        "pid_kalman; set_pid: its gains), set one manual cooler power (set_duty), measure/check the transmission map and focus; read past runs, their analyst findings, the "
         "Temperature agent's messages and the Scientist report. To hold the box at a temperature for a while, use "
-        "start_hold(target, duration_s): a PC-side controller then sets the cooler every few seconds in the "
-        "background; follow it with hold_status and end it with stop_hold (the box's own PID takes over). While a hold "
+        "start_hold(target, duration_s): a PC-side controller, with its own PID values, then sets the cooler every few "
+        "seconds in the background; follow it with hold_status and end it with stop_hold (the box's own control takes "
+        "over, which does nothing in mode off). After a write, confirmed false means that the box does not show the new value: say so. While a hold "
         "runs, only the read tools, hold_status and stop_hold work. Every action goes through the lab's permissions "
         "and limits."))
     human = human or Human(approver=ask_tty)
@@ -170,6 +173,11 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
             raise PermissionError(f"{name} refused by the human (HUMAN mode {human.mode!r})")
         return run()
 
+    def checked(result) -> dict:
+        """The check after a write (Lab.confirm) for a tool's answer: "confirmed", and what the box shows if it is false."""
+        ok = (result or {}).get("confirmed")
+        return {} if ok is None else {"confirmed": True} if ok else {"confirmed": False, "box_shows": result["read"]}
+
     def reading(get) -> dict:
         """A box reading (get_temperature / get_status), marked if it is an old one the lab reused after a missed read."""
         try:
@@ -198,7 +206,8 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
     @server.tool()
     async def get_status() -> dict:
-        """Lab time (s), Kalman temperature, target, control on/off, cooler duty, map age (s), last map check, last
+        """Lab time (s), Kalman temperature, target, the box's own control (control on/off, mode, kp, ki, kd; null if the
+        box does not say), manual cooler power on/off, cooler duty, map age (s), last map check, last
         focus brightness eta. reading_old true: the box did not answer, its values are old (reading_age_s)."""
         return call("get_status", {}, lambda: reading(door.get_status))
 
@@ -226,16 +235,42 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
         args = {"T": T}
 
         def run():
-            act("set_target", args, lambda: door.set_target(T))
+            result = act("set_target", args, lambda: door.set_target(T))
             warning = target_vs_room(T, door.get_temperature().get("room"))
-            return {"target": T, **({"warning": warning} if warning else {})}
+            return {"target": T, **checked(result), **({"warning": warning} if warning else {})}
         return call("set_target", args, run)
 
     @server.tool()
     async def set_control(on: bool) -> dict:
-        """Switch the box temperature control (PID) on or off."""
+        """Switch the box's own control off (also manual cooler power), or on again after that. A mode "off" that a person
+        chose with set_mode is only changed by set_mode."""
         args = {"on": on}
-        return call("set_control", args, lambda: act("set_control", args, lambda: door.set_control(on)) or {"control": on})
+        return call("set_control", args, lambda: {"control": on, **checked(act("set_control", args, lambda: door.set_control(on)))})
+
+    @server.tool()
+    async def set_mode(mode: str) -> dict:
+        """The box's own control: "off" (no cooling, also ends manual cooler power), "pid" (PID on the raw temperature) or
+        "pid_kalman" (PID on the filtered temperature). The box remembers it, also after a restart. This is not
+        start_hold, which is a controller on the PC with its own PID values."""
+        args = {"mode": mode}
+        return call("set_mode", args, lambda: {"mode": mode, **checked(act("set_mode", args, lambda: door.set_mode(mode)))})
+
+    @server.tool()
+    async def set_pid(kp: float | None = None, ki: float | None = None, kd: float | None = None) -> dict:
+        """New PID values of the box's own control; give only the ones to change, the others keep the values read from the
+        box just before. The box remembers them. They do not change start_hold, which has its own PID values."""
+        args = {k: v for k, v in {"kp": kp, "ki": ki, "kd": kd}.items() if v is not None}
+
+        def run():
+            if not args:
+                raise ValueError("set_pid: give at least one of kp, ki, kd")
+            status = door.read_status()
+            before = {k: status.get(k) for k in ("kp", "ki", "kd")}
+            if status.get("reading_error") or None in before.values():
+                raise LabError("set_pid: the present PID values can't be read from the box, so nothing was sent")
+            gains = {**before, **args}
+            return {**gains, "before": before, **checked(door.set_pid(**gains))}
+        return call("set_pid", args, lambda: act("set_pid", args, run))
 
     @server.tool()
     async def measure_map() -> dict:
@@ -255,15 +290,26 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
     @server.tool()
     async def set_duty(duty: int, timeout_s: float = 10) -> dict:
-        """One manual cooler power: duty 0 .. max_duty (PWM of 1023) for timeout_s seconds, then the box's own PID
+        """One manual cooler power: duty 0 .. max_duty (PWM of 1023) for timeout_s seconds, then the box's own control
         again; duty -1 ends manual mode at once. Only within the lab limits; refused while a hold runs."""
         args = {"duty": duty, "timeout_s": timeout_s}
-        return call("set_duty", args, lambda: act("set_duty", args, lambda: door.set_duty(duty, timeout_s)))
+
+        def run():
+            wanted = {"manual": False} if duty == -1 else {"manual": True, "duty": duty}
+            try:
+                answer = door.set_duty(duty, timeout_s)
+            except LabError as error:               # a lost answer: the command may be there all the same
+                if getattr(error, "refused", False) or not door.confirm(wanted)["confirmed"]:
+                    raise LabError(f"manual cooler power is not confirmed ({error})") from error
+                return {**args, "manual": wanted["manual"], "confirmed": True}
+            return {**answer, **checked(door.confirm(wanted))}
+        return call("set_duty", args, lambda: act("set_duty", args, run))
 
     @server.tool()
     async def start_hold(target: float, duration_s: float, controller: str = "pid_kalman") -> dict:
         """Hold the box at target (°C) for duration_s seconds with a PC-side controller (controller: "pid_kalman")
-        that sets the cooler power every few seconds; returns at once. One hold at a time; while it runs only the read
+        that sets the cooler power every few seconds; it has its own PID values and is not the box's own control
+        (set_mode, set_pid), which only takes over afterwards. Returns at once. One hold at a time; while it runs only the read
         tools, hold_status and stop_hold work. The target has the same limits as set_target."""
         args = {"target": target, "duration_s": duration_s, "controller": controller}
 
@@ -277,7 +323,9 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
             def begin():
                 # The target first, in this thread: the SafeLab checks (role, limits, read-only box) refuse at once.
-                door.set_target(target)
+                if checked(door.set_target(target)).get("confirmed") is False:
+                    raise LabError("the new box target is not confirmed, so the hold was not started")
+                mode = door.read_status().get("mode")
                 warning = target_vs_room(target, door.get_temperature().get("room"))
                 # The status before run_hold's first step (it fills the same keys).
                 stop, progress = threading.Event(), {"steps": 0, "elapsed_s": 0.0, "last_duty": None, "last_raw": None,
@@ -286,17 +334,18 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
                 def body():
                     try:
                         run_hold(Serialised(door, lock), CONTROLLERS[controller](), target, duration_s,
-                                 out_dir=hold_dir, lab_name="mcp", install_signals=False, stop=stop, progress=progress)
+                                 out_dir=hold_dir, lab_name="mcp", install_signals=False, stop=stop, progress=progress,
+                                 set_target=False)
                     except Exception as error:      # run_hold has cancelled manual mode before raising
                         progress["stopped_by"] = f"failed: {type(error).__name__}: {error}"
                     with lock:
                         door.note(f"hold ended: {progress.get('stopped_by')}, {progress.get('steps')} steps, manual "
                                   f"mode cancelled {progress.get('cancelled')}", level="info")
 
-                hold.update(stop=stop, progress=progress, info=args,
+                hold.update(stop=stop, progress=progress, info={**args, "box_mode": mode},
                             thread=threading.Thread(target=body, name="mcp-hold", daemon=True))
                 hold["thread"].start()
-                return {"started": True, **args, **({"warning": warning} if warning else {})}
+                return {"started": True, **args, "box_mode": mode, **({"warning": warning} if warning else {})}
             return act("start_hold", args, begin)
         return call("start_hold", args, run)
 
@@ -311,8 +360,8 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
 
     @server.tool()
     async def hold_status() -> dict:
-        """The hold: running, target, duration_s, controller, elapsed_s (lab time), steps, last_duty, last_raw,
-        last_filtered, csv (its log), and stopped_by and cancelled when it has ended; {"running": false} if there
+        """The hold: running, target, duration_s, controller, box_mode (the box's own control, which takes over afterwards),
+        elapsed_s (lab time), steps, last_duty, last_raw, last_filtered, csv (its log), and stopped_by and cancelled when it has ended; {"running": false} if there
         was none."""
         return call("hold_status", {}, hold_info, locked=False)
 
@@ -443,7 +492,7 @@ if __name__ == "__main__":
         tools = sorted(t.name for t in await server.list_tools())
         print(f"tools: {tools}")
         assert tools == sorted(["get_temperature", "get_status", "get_log", "wait", "set_target", "set_control",
-                                "measure_map", "check_map", "focus", "list_runs", "run_summary", "findings", "messages",
+                                "set_mode", "set_pid", "measure_map", "check_map", "focus", "list_runs", "run_summary", "findings", "messages",
                                 "set_duty", "start_hold", "hold_status", "stop_hold"])
         ok, t = await call("get_temperature")
         ok2, status = await call("get_status")
@@ -460,6 +509,40 @@ if __name__ == "__main__":
         ok, log = await call("get_log", {"last_n": 3})
         assert ok and len(log["lines"]) == 3 and "focus" in log["lines"][-1]
         assert (await call("set_control", {"on": True}))[0]
+
+        # The box's own control: mode and PID values, one value alone keeps the others; every write is read back.
+        for mode in ("off", "pid", "pid_kalman"):
+            assert await call("set_mode", {"mode": mode}) == (True, {"mode": mode, "confirmed": True})
+            assert (await call("get_status"))[1]["mode"] == mode
+            if mode == "off":
+                ok, text = await call("set_control", {"on": True})
+                print(f"set_control(on) after a chosen off: {text}")
+                assert not ok and "refused: the control stays off: a person chose" in text
+        ok, pid = await call("set_pid", {"kp": 300})
+        print(f"set_pid(kp=300): {pid}")
+        assert ok and pid == {"kp": 300.0, "ki": 4.0, "kd": 40.0, "before": {"kp": 200.0, "ki": 4.0, "kd": 40.0}, "confirmed": True}
+        assert (await call("get_status"))[1]["kp"] == 300 and (await call("set_pid", {"kp": 200}))[0]
+        for name, args, expect in [("set_mode", {"mode": "fast"}, "unknown mode"), ("set_pid", {}, "at least one"),
+                                   ("set_pid", {"ki": 11}, "ki 11 outside"), ("set_pid", {"kp": -1}, "kp -1 outside")]:
+            ok, text = await call(name, args)
+            assert not ok and expect in text, text
+        assert (await call("get_status"))[1]["ki"] == 4, "a refused value changes nothing"
+        plain_read, lab.read_status = lab.read_status, lambda: {**plain_read(), "target": 20.0, "mode": "pid", "kp": 200.0,
+                                                                "manual": False}
+        for name, args in [("set_target", {"T": 19.0}), ("set_mode", {"mode": "off"}), ("set_pid", {"kp": 300}),
+                           ("set_duty", {"duty": 300})]:
+            ok, result = await call(name, args)
+            assert ok and result["confirmed"] is False and result["box_shows"], (name, result)
+        print(f"a value that did not change: {result}")
+        ok, text = await call("start_hold", {"target": 19.0, "duration_s": 60})
+        assert not ok and "not confirmed" in text
+        lab.read_status = lambda: {**plain_read(), "kp": None}
+        ok, text = await call("set_pid", {"kp": 300})
+        assert not ok and "can't be read" in text
+        del lab.read_status
+        for name, args in [("set_duty", {"duty": -1}), ("set_mode", {"mode": "pid_kalman"}), ("set_target", {"T": 20.0}),
+                           ("set_pid", {"kp": 200})]:
+            assert (await call(name, args))[1]["confirmed"]
 
         # Refusals come back as clear tool errors, not crashes.
         for name, args, expect in [
@@ -494,14 +577,16 @@ if __name__ == "__main__":
         print(f"tool calls {calls}, notes by mcp {len(notes)} ({sum(n['level'] == 'warning' for n in notes)} warnings)")
         assert len(notes) == calls + 1
 
-        # Another role: a map_agent client may not set the target.
-        map_server = build(SafeLab(lab, "mcp", "map_agent"), state, Human("off"), report)
-        try:
-            await map_server.call_tool("set_target", {"T": 20.0})
-            raise AssertionError("map_agent role must refuse set_target")
-        except ToolError as error:
-            print(f"map_agent role, set_target: {error}")
-            assert "may not call set_target" in str(error)
+        # Other roles: only the operator may set the target, the mode and the PID values.
+        for role in ("map_agent", "temperature_agent"):
+            role_server = build(SafeLab(lab, "mcp", role), state, Human("off"), report)
+            for name, args in [("set_target", {"T": 20.0}), ("set_mode", {"mode": "pid"}), ("set_pid", {"kp": 300})]:
+                try:
+                    await role_server.call_tool(name, args)
+                    raise AssertionError(f"{role} role must refuse {name}")
+                except ToolError as error:
+                    assert f"the {role} role may not" in str(error), error
+            print(f"{role} role, {name}: refused")
 
         # An old reading, reused by the lab after a missed read, is marked for the client.
         class OldReading(SimLab):
@@ -592,8 +677,8 @@ if __name__ == "__main__":
         assert live["running"] and live["last_duty"] is not None and live["last_raw"] is not None and \
             "stopped_by" not in live
         for name, args in [("start_hold", {"target": 19.0, "duration_s": 60}), ("wait", {"seconds": 5}),
-                           ("set_target", {"T": 19.0}), ("set_control", {"on": True}), ("measure_map", {}),
-                           ("check_map", {}), ("focus", {"point": 27}), ("set_duty", {"duty": 300})]:
+                           ("set_target", {"T": 19.0}), ("set_control", {"on": True}), ("set_mode", {"mode": "off"}),
+                           ("set_pid", {"kp": 300}), ("measure_map", {}), ("check_map", {}), ("focus", {"point": 27}), ("set_duty", {"duty": 300})]:
             ok, text = await call(name, args)
             assert not ok and "a hold is running, stop_hold first" in text, (name, text)
         print(f"while a hold runs, {name}: {text}")

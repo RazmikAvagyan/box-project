@@ -1,8 +1,9 @@
 """
 laser.py - a person switches the lab laser on and off from the lab PC. Class 4 laser, 532 nm: wear goggles.
 
-Only for a person at the keyboard: agents, the chatbot and the run programs must never import or call it (the self-test
-checks every Python file of the project). "on" always asks first and there is no option to skip the question. "off" works
+Only for a person: agents, the MCP server and the run programs must never import or call it. The one exception is the chat
+page's laser switch, chatbot/laser.py (used by chatbot/server.py only): a person's card with a tick box for "on", at once for
+"off", never the AI. The self-test checks every Python file of the project. Here "on" always asks first and there is no option to skip the question. "off" works
 at once. Neither uses the device lock: "off" must always work, and the laser is switched on while a run has the lock.
 The laser's state cannot be read, so the program only says that the command was sent. Settings in LASER.
 
@@ -47,8 +48,9 @@ def confirmed() -> bool:
     return True
 
 
-def send(command: str, connect=open_port, wait=time.sleep) -> int:
-    """Send "on" or "off" to the laser; the exit code (0: sent). Any failure or Ctrl+C: the warning, exit code 1."""
+def send(command: str, connect=open_port, wait=time.sleep, say=print) -> int:
+    """Send "on" or "off" to the laser; the exit code (0: sent). Any failure or Ctrl+C: the warning, exit code 1. say: gets
+    every text."""
     try:
         port = connect()
         try:
@@ -59,15 +61,15 @@ def send(command: str, connect=open_port, wait=time.sleep) -> int:
         finally:
             port.close()
     except ImportError:
-        print("pyserial is missing. Install it with: python -m pip install pyserial")
+        say("pyserial is missing. Install it with: python -m pip install pyserial")
     except KeyboardInterrupt:
-        print("stopped before the end")
+        say("stopped before the end")
     except Exception as error:               # whatever went wrong, the person must get the warning
-        print(f"sending \"{command}\" failed: {error}")
+        say(f"sending \"{command}\" failed: {error}")
     else:
-        print(f"command sent: {command}. The laser's real state can't be read: check it yourself.")
+        say(f"command sent: {command}. The laser's real state can't be read: check it yourself.")
         return 0
-    print(MAY_BE_ON)
+    say(MAY_BE_ON)
     return 1
 
 
@@ -78,22 +80,29 @@ def main(command: str, connect=open_port, wait=time.sleep) -> int:
     return send(command, connect, wait)
 
 
-def uses_laser(source: str) -> bool:
-    """Does this Python code import laser.py, name it in a text (a command to start it) or use its settings?"""
+def uses_laser(source: str) -> set[str]:
+    """Which laser code this Python code imports, names in a text (a command to start it) or uses: "real_lab" (this file or
+    its settings), "chatbot" (the chat page's laser switch)."""
+    found = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [f"{node.module or ''}.{a.name}" for a in node.names]
+            if node.level and any(n.strip(".").split(".")[0] == "laser" for n in names):      # from . import laser, from .laser import x
+                names.append(".laser")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             names = [node.value]
         elif isinstance(node, ast.Attribute):
             names = [f".{node.attr}"]
         else:
             continue
-        if any("real_lab.laser" in n or "laser.py" in n or n in (".laser", "config.LASER", ".LASER") for n in names):
-            return True
-    return False
+        for n in names:
+            if "chatbot.laser" in n or "chatbot/laser.py" in n or n == ".laser_control":
+                found.add("chatbot")
+            if "real_lab.laser" in n or "laser.py" in n.replace("chatbot/laser.py", "") or n in (".laser", "config.LASER", ".LASER"):
+                found.add("real_lab")
+    return found
 
 
 def self_test() -> None:
@@ -170,16 +179,20 @@ def self_test() -> None:
 
     for code in ("from real_lab import laser", "import real_lab.laser as x", "from real_lab.laser import send", "from . import laser",
                  "import_module('real_lab.laser')", "run(['python', '-m', 'real_lab.laser', 'on'])", "run('python real_lab/laser.py on')",
-                 "from config import LASER", "import config\nconfig.LASER['port']"):
-        assert uses_laser(code), code
+                 "from config import LASER", "import config\nconfig.LASER['port']", "from .laser import send"):
+        assert uses_laser(code) == {"real_lab"}, code
+    for code in ("from chatbot.laser import LaserControl", "from chatbot import laser", "import_module('chatbot.laser')", "bot.laser_control.off('x')"):
+        assert uses_laser(code) == {"chatbot"}, code
     assert not uses_laser("laser = 1  # real_lab.laser\nprint('the laser is switched by hand')")
     root = Path(__file__).resolve().parent.parent
     folders = ("agents", "analysis", "box_simulation", "chatbot", "experiments", "mcp_server", "optics_simulation", "real_lab")
     files = [f for f in [*root.glob("*.py"), *(f for d in folders for f in (root / d).rglob("*.py"))] if f != Path(__file__).resolve()]
     assert {"agents", "chatbot", "mcp_server", "real_lab"} <= {f.relative_to(root).parts[0] for f in files}
-    users = [str(f.relative_to(root)) for f in files if uses_laser(f.read_text(encoding="utf-8"))]
-    assert not users, f"only a person may use the laser program, but these files do: {users}"
-    print(f"no other program uses it ({len(files)} files checked)")
+    users = {f.relative_to(root).as_posix(): uses_laser(f.read_text(encoding="utf-8")) for f in files}
+    users = {name: found for name, found in users.items() if found}
+    assert users == {"chatbot/laser.py": {"real_lab", "chatbot"}, "chatbot/server.py": {"chatbot"}}, \
+        f"only the chat page's laser switch may use the laser program, but these files do: {users}"
+    print(f"only the chat page's laser switch uses it ({len(files)} files checked)")
     print("laser.py self-test passed (fake serial port, no hardware)")
 
 

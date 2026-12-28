@@ -29,6 +29,7 @@ probe. summary.json says which was the main one (room_sensor, REAL_BOX); it is p
 python -m agents.map_agent.real_run                        the AI run on the lab PC (REAL_AGENT_RUN settings)
 python -m agents.map_agent.real_run --brain rules          the rules baseline
 python -m agents.map_agent.real_run --brain rules --label box_open --expect_box_C 22.4   named run with a start check
+python -m agents.map_agent.real_run --no_cooling            start although the box's own control is "off" (else it stops at once)
 python -m agents.map_agent.real_run --fake --brain fake --duration_s 120   at home: fake devices, stand-in box, no network
 python -m agents.map_agent.real_run --test                 self-test: the stand-in box goes down mid-run (temp folders)
 """
@@ -61,7 +62,7 @@ from config import HARDWARE, REAL_BOX, STATE
 from real_lab import device_lock, hardware, stand_in
 from real_lab import room as rooms
 from real_lab.hardware import FakeSLM
-from real_lab.lab import RealLab
+from real_lab.lab import OFF_AT_START, RealLab, mode_at_start
 
 
 def step_line(step: dict) -> str:
@@ -104,9 +105,10 @@ def start_check(start: dict, expect_box_C: float | None, expect_slm_C: float | N
 def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STATE["db_path"],
         map_L_ratio: int = SETTINGS["map_L_ratio"], phase_scale: float = HARDWARE["slm_phase_scale"],
         label: str | None = None, expect_box_C: float | None = None, expect_slm_C: float | None = None,
-        start_tolerance_C: float = SETTINGS["start_tolerance_C"], yes: bool = False) -> tuple[Path, str]:
+        start_tolerance_C: float = SETTINGS["start_tolerance_C"], yes: bool = False,
+        no_cooling: bool = False) -> tuple[Path | None, str]:
     """One run; returns (its output folder, how it stopped: "completed", "ctrl_c", "declined at start check" or
-    "error: ..."). map_L_ratio and phase_scale: this run's map patterns per input and SLM phase scale (the hardware
+    "error: ..."). A box whose own control is "off" is an error at the start (folder None), unless no_cooling is wanted. map_L_ratio and phase_scale: this run's map patterns per input and SLM phase scale (the hardware
     settings passed to RealLab). label: added to the run name; expect_box_C / expect_slm_C: the start check (C),
     yes: no y/N question on a start warning."""
     s = SETTINGS
@@ -119,6 +121,14 @@ def run(brain: str, duration_s: float, fake: bool | None, state_path: str = STAT
                                                    s["stand_in_probe_C"])
     else:
         box_url, room_url = REAL_BOX["url"], REAL_BOX["room_url"]
+    if mode_at_start(box_url) == "off":
+        print(f"{'note' if no_cooling else 'NOT STARTED'}: {OFF_AT_START}."
+              + ("" if no_cooling else " Switch it on first (chatbot or the box's page), or add --no_cooling for a run without cooling."))
+        if not no_cooling:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            return None, "error: the box's own control is off"
     state = LabState(state_path)
     for key in brains.USAGE:
         brains.USAGE[key] = 0
@@ -348,6 +358,19 @@ def self_test() -> None:
         assert summary["start"]["warnings"] == [] and abs(summary["start"]["box_C"] - SETTINGS["stand_in_box_C"]) <= tol
         print(f"label run: folder {out.name}, start {summary['start']}")
 
+        # The box's own control is "off" from before: not started, no device, no folder; with no_cooling only a note.
+        folders = lambda: sorted(p.name for p in Path(tmp).iterdir())
+        before, stand_in.start = folders(), lambda *args: start(*args, mode="off")
+        try:
+            assert run("fake", 600, True, state_path=str(Path(tmp) / "off.sqlite")) == (None, "error: the box's own control is off")
+            assert folders() == before
+            real_input, builtins.input = builtins.input, lambda prompt: "n"
+            out, stopped_by = run("fake", 600, True, state_path=str(Path(tmp) / "lab.sqlite"), label="no_cooling", no_cooling=True,
+                                  expect_box_C=SETTINGS["stand_in_box_C"] + 1.0)
+        finally:
+            stand_in.start, builtins.input = start, real_input
+        assert out is not None and stopped_by == "declined at start check", "it got as far as the start check"
+
         asked, real_input = [], builtins.input
         builtins.input = lambda prompt: asked.append(prompt) or "n"
         try:
@@ -379,6 +402,7 @@ if __name__ == "__main__":
     parser.add_argument("--expect_slm_C", type=float, default=None, help="expected SLM temperature at the start (C)")
     parser.add_argument("--start_tolerance_C", type=float, default=SETTINGS["start_tolerance_C"],
                         help="start check tolerance (C)")
+    parser.add_argument("--no_cooling", action="store_true", help='start also if the box\'s own control is "off"')
     parser.add_argument("--yes", action="store_true", help="no y/N question on a start check warning")
     args = parser.parse_args()
     # Real optics or a writable real box: only if no other program has the devices (before anything is opened or written).
@@ -387,5 +411,5 @@ if __name__ == "__main__":
     _, stopped_by = run(args.brain, args.duration_s, True if args.fake else SETTINGS["fake_hardware"],
                         map_L_ratio=args.map_L_ratio, phase_scale=args.phase_scale, label=args.label,
                         expect_box_C=args.expect_box_C, expect_slm_C=args.expect_slm_C,
-                        start_tolerance_C=args.start_tolerance_C, yes=args.yes)
+                        start_tolerance_C=args.start_tolerance_C, yes=args.yes, no_cooling=args.no_cooling)
     sys.exit(1 if stopped_by.startswith("error") else 0)

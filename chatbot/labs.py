@@ -21,7 +21,7 @@ import subprocess
 import sys
 
 from config import CHATBOT as SETTINGS
-from config import DEVICE_LOCK, HARDWARE, REAL_BOX
+from config import DEVICE_LOCK, HARDWARE, REAL_AGENT_RUN, REAL_BOX
 from real_lab import device_lock
 
 LIST_DEVICES = ('Get-PnpDevice -PresentOnly -Status OK | ForEach-Object '
@@ -110,9 +110,11 @@ class Labs:
             held.release()
 
     def _real(self, state):
-        """RealLab with the real SLM and camera; state None: no line in the lab database."""
+        """RealLab with the real SLM and camera and the SLM squares of the real runs (REAL_AGENT_RUN grid); state None: no
+        line in the lab database."""
         from real_lab.lab import RealLab
-        return RealLab(state, SETTINGS["real_run_name"], self.box_url, self.room_url, fake_hardware=False, **self.real)
+        given = {"fake_hardware": False, "hardware_settings": {"slm_macro_grid": REAL_AGENT_RUN["grid"]}, **self.real}
+        return RealLab(state, SETTINGS["real_run_name"], self.box_url, self.room_url, **given)
 
     def problems(self) -> list[str]:
         """Why the real lab can't be used now, in plain words ([]: it can). Reads only."""
@@ -188,4 +190,8 @@ if __name__ == "__main__":
                 (f"python.exe | {project}\\.venv\\Scripts\\python.exe c:\\.vscode\\extensions\\lsp_server.py", None),
                 (f"python.exe | {project}\\.venv\\Scripts\\python.exe -m chatbot.server", None)]:
             assert used_by(lambda: [line]) == (expected and f"{expected} is running. Close it first"), (line, used_by(lambda: [line]))
+    # The real lab of the page measures with the squares of the real runs; a setting of the tests still wins.
+    squares = lambda **real: Labs(None, "http://127.0.0.1:1/api/status", "", real=real)._real(None).N
+    assert squares() == REAL_AGENT_RUN["grid"] ** 2 and squares(hardware_settings={"slm_macro_grid": 4}) == 16
+    print(f"SLM squares of the real lab: {squares()}")
     print("labs.py self-test passed")

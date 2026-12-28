@@ -1,168 +1,283 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Box lab chat</title>
+<script>
+  // Before anything is drawn, so the wrong theme never flashes. Dark unless this browser remembers light.
+  try { if (localStorage.getItem("theme") === "light") document.documentElement.dataset.theme = "light"; } catch (e) { /* not remembered */ }
+</script>
 <style>
   :root {
-    color-scheme: light dark;
-    --bg: #f3f5f8; --card: #ffffff; --text: #1c2430; --muted: #566274; --line: #dbe1e9;
-    --user: #dce9fb; --reply: #f0f2f6; --accent: #1f5fae; --real: #b3261e; --ok: #1b6e41;
-    --warn-bg: #fff0cc; --warn-text: #6b4500; --shadow: 0 1px 3px rgba(20, 30, 50, .10);
+    color-scheme: dark;
+    --bg: #171a1f; --side: #101317; --raised: #20252c; --text: #e8ebf0; --muted: #a7b0bd; --line: #2d343d;
+    --user: #26364d; --hover: #232931; --accent: #2f6fc0; --focus: #7db3f5; --real: #c23b32; --real-text: #f3948b; --ok: #1f7a49;
+    --warn-bg: #43350f; --warn-text: #ffe09a; --wait-bg: #1d2c41; --wait-line: #5b9bea; --shadow: 0 8px 28px rgba(0, 0, 0, .5);
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #12161c; --card: #1b2129; --text: #e7ecf3; --muted: #a3afbf; --line: #323b47;
-      --user: #1f3f68; --reply: #27303b; --accent: #2f6fc0; --real: #c23b32; --ok: #23804e;
-      --warn-bg: #46360f; --warn-text: #ffe09a; --shadow: none;
-    }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff; --side: #f1f3f6; --raised: #f6f8fa; --text: #1c2430; --muted: #566274; --line: #dce1e8;
+    --user: #e0eafa; --hover: #e4e8ee; --accent: #1f5fae; --focus: #1f5fae; --real: #b3261e; --real-text: #a8221b; --ok: #1b6e41;
+    --warn-bg: #fff0cc; --warn-text: #6b4500; --wait-bg: #eaf2fd; --wait-line: #1f5fae; --shadow: 0 8px 28px rgba(20, 30, 50, .22);
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+  body { margin: 0; height: 100vh; display: flex; overflow: hidden; background: var(--bg); color: var(--text);
          font: 15px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 20px; background: var(--card);
-           border-bottom: 1px solid var(--line); }
-  h1 { font-size: 16px; margin: 0; }
-  .switch { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
-  .switch button { padding: 3px 12px; border: none; border-radius: 999px; background: none; color: var(--muted); font-size: 12px;
-                   font-weight: 700; letter-spacing: .03em; }
-  .switch button:disabled { opacity: 1; }
-  .sim #to-sim { background: var(--accent); color: #fff; }
-  .real #to-real { background: var(--real); color: #fff; }
-  body.real header { border-bottom: 3px solid var(--real); }
-  dialog { max-width: 420px; padding: 20px; border: 2px solid var(--real); border-radius: 14px; background: var(--card); color: var(--text); }
-  dialog::backdrop { background: rgba(0, 0, 0, .45); }
-  dialog p { margin: 0 0 14px; }
-  dialog #ask { font-weight: 600; }
-  dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
-  .chip { padding: 3px 12px; border-radius: 999px; font-size: 13px; background: var(--warn-bg); color: var(--warn-text); }
-  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 16px; padding: 16px 20px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
-  #chat { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-  #messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
-  .msg { max-width: min(85%, 640px); padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 4px; }
-  .assistant { align-self: flex-start; background: var(--reply); border-bottom-left-radius: 4px; }
-  .lab { align-self: center; color: var(--muted); font-size: 13px; padding: 2px 10px; text-align: center; }
-  .notice { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
-  .thinking { color: var(--muted); font-style: italic; }
-  .welcome { margin: auto; max-width: 480px; text-align: center; }
-  .welcome h2 { font-size: 20px; margin: 0 0 6px; }
-  .welcome p { color: var(--muted); margin: 0 0 16px; }
-  .examples { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
-  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text);
-           padding: 7px 14px; cursor: pointer; }
-  button:hover:enabled { border-color: var(--accent); }
+  body.real { border-top: 3px solid var(--real); }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: none; color: var(--text);
+           padding: 6px 14px; cursor: pointer; }
+  button:hover:enabled { border-color: var(--muted); }
   button:disabled { opacity: .5; cursor: default; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .icon { display: inline-flex; flex: none; padding: 7px; border: none; border-radius: 8px; color: var(--muted); }
+  .icon:hover:enabled { background: var(--hover); color: var(--text); }
+  .icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .primary { background: var(--accent); border-color: transparent; color: #fff; }
   .approve { background: var(--ok); border-color: transparent; color: #fff; }
   .danger { background: var(--real); border-color: transparent; color: #fff; }
-  form { display: flex; align-items: flex-end; gap: 10px; padding: 12px; border-top: 1px solid var(--line); }
-  textarea { flex: 1; min-width: 0; resize: none; max-height: 160px; padding: 8px 12px; border: 1px solid var(--line);
-             border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; }
-  aside { overflow-y: auto; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
-  .groups { display: flex; flex-direction: column; gap: 12px; flex: none; }
-  .group { padding: 12px 16px; flex: none; }
-  .group h2 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-  .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 14px; }
-  .row span:first-child { color: var(--muted); }
-  .row span:last-child { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .row.warn { background: var(--warn-bg); margin: 2px -8px; padding: 4px 8px; border-radius: 8px; }
-  .row.warn span { color: var(--warn-text); }
-  .row.warn span:last-child { font-weight: 600; }
-  .row label { color: var(--muted); }
+
+  /* The sidebar and the status panel: beside the chat (docked) or, in a narrow window, over it (over), but always below the
+     top bar (--top), so they never cover Laser off or the laser warning. */
+  #chats { flex: none; width: 260px; display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--line); }
+  body[data-side="closed"] #chats, body[data-panel="closed"] #panel { display: none; }
+  body[data-side="over"] #chats { position: fixed; z-index: 20; left: 0; top: var(--top); bottom: 0; box-shadow: var(--shadow); }
+  body[data-panel="over"] #panel { position: fixed; z-index: 20; right: 0; top: var(--top); bottom: 0; box-shadow: var(--shadow); }
+  body[data-side="docked"] .whenclosed { display: none; }
+  .brand { display: flex; align-items: center; justify-content: space-between; padding: 12px 10px 8px 18px; font-weight: 600; font-size: 16px; }
+  #newchat { margin: 0 10px 8px; padding: 7px 8px; text-align: left; border: none; border-radius: 8px; }
+  #newchat:hover:enabled { background: var(--hover); }
+  #chatlist { flex: 1; overflow-y: auto; padding: 0 10px 10px; }
+  #chatlist h2 { margin: 14px 8px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .saved { display: flex; align-items: center; border-radius: 8px; }
+  .saved:hover, .saved:focus-within, .saved.open { background: var(--hover); }
+  .saved .pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; border: none; border-radius: 8px; padding: 6px 4px 6px 8px;
+                 text-align: left; }
+  .saved .title { flex: 1; min-width: 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag { flex: none; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .tag.reallab { color: var(--real-text); }
+  .saved .more { flex: none; border: none; padding: 2px 8px; color: var(--muted); opacity: 0; }
+  .saved:hover .more, .saved:focus-within .more, .saved.open .more { opacity: 1; }
+  .saved input { flex: 1; min-width: 0; margin: 3px; padding: 3px 6px; font: inherit; font-size: 14px; border: 1px solid var(--focus);
+                 border-radius: 6px; background: var(--bg); color: var(--text); }
+  #menu { position: fixed; z-index: 25; width: 130px; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px;
+          box-shadow: var(--shadow); }
+  #menu button { display: block; width: 100%; padding: 6px 10px; border: none; border-radius: 7px; text-align: left; font-size: 14px; }
+  #menu button:hover, #menu button:focus { background: var(--hover); }
+  #menu .bad { color: var(--real-text); }
+  #theme { display: flex; gap: 2px; margin: 10px; padding: 2px; border: 1px solid var(--line); border-radius: 9px; }
+  #theme button { flex: 1; padding: 3px 8px; border: none; border-radius: 7px; color: var(--muted); font-size: 13px; }
+  #theme button[aria-pressed="true"] { background: var(--hover); color: var(--text); font-weight: 600; }
+
+  #rest { flex: 1; min-width: 0; display: flex; flex-direction: column; container-type: inline-size; }
+  header { position: relative; z-index: 30; flex: none; min-height: 56px; padding: 7px 14px; display: grid; align-items: center; gap: 6px 12px;
+           grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); background: var(--bg); border-bottom: 1px solid var(--line); }
+  #left, #right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  #right { justify-content: flex-end; gap: 10px; }
+  #name { min-width: 0; padding-left: 4px; }
+  h1 { margin: 0; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #sub { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; line-height: 1.35; color: var(--warn-text); }
+  :root[data-theme="dark"] #sub { color: #f0cf7d; }
+  #busy { color: var(--muted); }
+  .switch { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 999px; }
+  .switch button { padding: 3px 12px; border: none; border-radius: 999px; color: var(--muted); font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .switch button:disabled { opacity: 1; }
+  .sim #to-sim { background: var(--accent); color: #fff; }
+  .real #to-real { background: var(--real); color: #fff; }
+  #lasertext { font-size: 12px; line-height: 1.3; color: var(--muted); text-align: right; }
+  #laseroff { flex: none; font-weight: 700; white-space: nowrap; }
+  @container (max-width: 800px) {
+    header { grid-template-columns: minmax(0, 1fr) auto; }
+    #right { grid-column: 2; grid-row: 1; }
+    .switch { grid-column: 1; grid-row: 2; justify-self: start; }
+    #lasertext { position: absolute; right: 14px; bottom: 9px; max-width: calc(100% - 275px); }
+    header.laser { padding-bottom: 9px; }
+  }
+  .problem { margin: 0; padding: 8px 14px; background: var(--warn-bg); color: var(--warn-text); font-size: 14px; }
+  #laserwarning { position: relative; z-index: 30; font-weight: 600; }
+  #work { flex: 1; min-height: 0; display: flex; }
+
+  /* The chat: a centred column of at most 760 px. */
+  #chat { flex: 1; min-width: 0; display: flex; flex-direction: column; --gap: max(20px, calc((100% - 760px) / 2)); }
+  #messages { flex: 1; min-height: 0; overflow-y: auto; padding: 24px var(--gap); display: flex; flex-direction: column; gap: 14px; }
+  .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { align-self: flex-end; max-width: 85%; padding: 8px 14px; border-radius: 14px; background: var(--user); }
+  .assistant { align-self: stretch; }
+  .lab { align-self: center; color: var(--muted); font-size: 13px; text-align: center; }
+  .notice { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+  .thinking { color: var(--muted); font-style: italic; }
+  .welcome { margin: auto; max-width: 520px; text-align: center; }
+  .welcome h2 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+  .welcome p { color: var(--muted); margin: 0 0 18px; }
+  .examples { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  #below { flex: none; padding: 0 var(--gap) 16px; }
+  #below .problem, .strip { border-radius: 10px; margin-bottom: 8px; }
+  #otherlab, .strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+  .strip { padding: 6px 8px 6px 14px; font-size: 14px; background: var(--wait-bg); border: 1px solid var(--wait-line); }
+  form { display: flex; align-items: flex-end; gap: 8px; padding: 7px; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); }
+  form:focus-within { border-color: var(--focus); }
+  textarea { flex: 1; min-width: 0; resize: none; max-height: 180px; padding: 6px 8px; border: none; outline: none; background: none; color: var(--text);
+             font: inherit; }
+  textarea:focus-visible { outline: none; }        /* the frame around it shows the focus */
+  textarea::placeholder { color: var(--muted); opacity: 1; }
+
+  #panel { flex: none; width: 300px; overflow-y: auto; padding: 4px 16px 16px; background: var(--bg); border-left: 1px solid var(--line); font-size: 13px; }
+  #hold.running { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--wait-line); border-radius: 10px; background: var(--wait-bg); }
+  #note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+  #note b { display: block; color: var(--text); font-size: 13px; }
+  .group { padding: 12px 0; }
+  .group + .group, .groups + .group, .group + .groups, .groups + div:not(:empty) { border-top: 1px solid var(--line); }
+  .group h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+  .row > :first-child { flex: none; max-width: 60%; color: var(--muted); }
+  .row > :last-child { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .row.warn { margin: 2px -8px; padding: 2px 8px; border-radius: 6px; background: var(--warn-bg); }
+  .row.warn > * { color: var(--warn-text); }
   .row .pick { display: flex; gap: 6px; min-width: 0; }
-  select { flex: 1; font: inherit; font-size: 13px; min-width: 0; max-width: 230px; padding: 3px 6px; border: 1px solid var(--line);
-           border-radius: 8px; background: var(--card); color: var(--text); }
+  select { flex: 1; min-width: 0; max-width: 180px; padding: 3px 6px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+           color: var(--text); }
   #models { flex: none; font-size: 12px; padding: 3px 8px; border-radius: 8px; }
-  #modeltext { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  .note { font-size: 13px; color: var(--muted); padding: 0 4px; margin: 0; }
-  .problem { background: var(--warn-bg); color: var(--warn-text); border-radius: 10px; padding: 8px 12px; font-size: 14px; margin: 0; }
-  .old { opacity: .55; }
-  progress { appearance: none; width: 100%; height: 10px; display: block; margin: 8px 0 10px; border: none; border-radius: 5px;
-             background: var(--line); overflow: hidden; }
+  #modeltext { color: var(--muted); overflow-wrap: anywhere; }
+  .old { opacity: .6; }
+  progress { appearance: none; width: 100%; height: 8px; display: block; margin: 8px 0 10px; border: none; border-radius: 4px; background: var(--line);
+             overflow: hidden; }
   progress::-webkit-progress-bar { background: var(--line); }
   progress::-webkit-progress-value { background: var(--accent); }
   progress::-moz-progress-bar { background: var(--accent); }
-  .proposal { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 12px; padding: 10px 14px;
-              background: var(--card); }
-  #messages .proposal { align-self: flex-start; width: min(85%, 460px); }
-  aside .proposal { margin-top: 8px; }
+
+  .proposal { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 10px; padding: 9px 13px; }
+  #messages .proposal { align-self: flex-start; width: min(100%, 500px); }
+  #panel .proposal { margin-top: 8px; }
+  .proposal.waiting { background: var(--wait-bg); border-color: var(--wait-line); }
+  .proposal.queued, .proposal.running, .proposal.sending { border-left-color: var(--wait-line); }
+  .proposal.done { border-left-color: var(--ok); }
+  .proposal.failed { border-left-color: var(--real); }
+  .proposal.lasercard.waiting { border-color: var(--real); }
   .proposal .plan { font-weight: 600; overflow-wrap: anywhere; }
   .proposal .meta, .proposal .state { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  .proposal .buttons { display: flex; gap: 8px; margin-top: 8px; }
-  .proposal.done { border-left-color: var(--ok); }
-  .proposal.failed, .proposal.rejected, .proposal.cancelled { border-left-color: var(--real); }
   .proposal.done .state, .proposal.failed .state { color: var(--text); }
+  .proposal .buttons { display: flex; gap: 8px; margin-top: 8px; }
+  .picture { margin: 10px 0 0; font-size: 13px; }
+  .picture .frame { position: relative; width: 200px; margin: 12px 0 12px 12px; }
+  .picture img { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+  .picture svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .picture circle { fill: none; vector-effect: non-scaling-stroke; }
+  .picture .under { stroke: #000; stroke-width: 4; }
+  .picture .ring { stroke: #ffb02e; stroke-width: 1.8; }
+  .picture b, .picture span { display: block; }
+  .picture span { color: var(--muted); font-size: 12px; }
+  .graph { margin: 10px 0 0; }
+  .graph svg { display: block; width: 100%; touch-action: pan-y; }
+  .graph text { fill: var(--muted); font-size: 10.5px; }
+  .graph .grid { stroke: var(--line); }
+  .graph .cross { stroke: var(--muted); }
+  .graph path { fill: none; stroke-width: 2; stroke-linejoin: round; }
+  .graph path.box { stroke: var(--wait-line); }
+  .graph path.target { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+  .graph .dot.box { fill: var(--wait-line); }
+  .graph .dot.target { fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .legend .box::before, .legend .target::before { content: ""; display: inline-block; width: 16px; margin-right: 5px; vertical-align: middle;
+                                                  border-top: 2px solid var(--wait-line); }
+  .legend .target::before { border-top: 2px dashed var(--muted); }
+  .graph .none { color: var(--muted); font-size: 12px; }
+  .tick { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+  .tick input { width: 17px; height: 17px; margin: 3px 0 0; flex: none; }
   details { margin-top: 6px; font-size: 12px; color: var(--muted); }
   summary { cursor: pointer; }
   pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 Menlo, Consolas, monospace; }
-  @media (max-width: 820px) {
-    body { height: auto; min-height: 100vh; }
-    header { padding: 10px 12px; }
-    main { display: flex; flex-direction: column; padding: 12px; gap: 12px; }
-    #chat { height: 72vh; min-height: 380px; flex: none; }
-    #messages { padding: 14px; }
-    .msg, #messages .proposal { max-width: 94%; width: auto; }
-    aside { overflow: visible; }
-  }
+
+  /* Not modal: Laser off must work while a question is open. */
+  dialog { position: fixed; z-index: 28; top: calc(var(--top) + 24px); max-width: min(420px, calc(100vw - 32px)); margin: 0 auto; padding: 18px 20px;
+           border: 1px solid var(--line); border-radius: 14px; background: var(--raised); color: var(--text); box-shadow: var(--shadow); }
+  dialog.toreal { border: 2px solid var(--real); }
+  dialog p { margin: 0 0 14px; }
+  #ask { font-weight: 600; }
+  #asknote { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
-<body class="{{LAB}}">
-<header>
-  <h1>Box lab</h1>
-  <div class="switch" role="group" aria-label="Lab">
-    <button id="to-sim" type="button">SIMULATED LAB</button><button id="to-real" type="button">REAL LAB</button>
+<body class="{{LAB}}" data-side="docked" data-panel="docked">
+<nav id="chats" aria-label="Saved chats">
+  <div class="brand"><span>Box lab</span>
+    <button id="closeside" class="icon" type="button" aria-label="Close the sidebar" title="Close the sidebar"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M7.5 3.5v13"/></svg></button></div>
+  <button id="newchat" type="button">+ New chat</button>
+  <p id="chatsproblem" class="problem" role="alert" hidden></p>
+  <div id="chatlist"></div>
+  <div id="theme" role="group" aria-label="Theme"><button type="button" data-set="dark">Dark</button><button type="button" data-set="light">Light</button></div>
+</nav>
+<div id="rest">
+  <header id="top">
+    <div id="left">
+      <button id="openside" class="icon whenclosed" type="button" aria-label="Open the sidebar" title="Open the sidebar"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M7.5 3.5v13"/></svg></button>
+      <button id="newicon" class="icon whenclosed" type="button" aria-label="New chat" title="New chat"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button>
+      <div id="name"><h1 id="title">New chat</h1>
+        <div id="sub"><span id="banner" hidden>{{BANNER}}</span><span id="readonly" hidden>read-only</span><span id="busy" role="status" hidden></span></div></div>
+    </div>
+    <div class="switch" role="group" aria-label="Lab">
+      <button id="to-sim" type="button">Simulated lab</button><button id="to-real" type="button">Real lab</button>
+    </div>
+    <div id="right">
+      <span id="lasertext" role="status" hidden></span>
+      <button id="laseroff" class="danger" type="button" hidden>Laser off</button>
+      <button id="togglepanel" class="icon" type="button" aria-label="Status panel" title="Show or hide the status panel"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M12.5 3.5v13"/></svg></button>
+    </div>
+  </header>
+  <p id="laserwarning" class="problem" role="alert" hidden></p>
+  <p id="error" class="problem" role="alert" hidden></p>
+  <p id="lost" class="problem" role="alert" hidden></p>
+  <div id="work">
+    <main id="chat" aria-label="Chat">
+      <div id="messages" aria-live="polite"></div>
+      <div id="below">
+        <div id="holdstrip" class="strip" hidden><span></span><button id="stop2" class="danger" type="button">Stop hold</button></div>
+        <div id="waitstrip" class="strip" hidden><span></span><button id="showcard" type="button">Show</button></div>
+        <div id="otherlab" class="problem" hidden><span></span><button id="newhere" type="button">New chat</button></div>
+        <form id="form">
+          <textarea id="input" rows="1" aria-label="Message" placeholder="Ask about the lab or ask for an action"></textarea>
+          <button id="send" class="primary" type="submit">Send</button>
+        </form>
+      </div>
+    </main>
+    <aside id="panel" aria-label="Lab status">
+      <p id="note" hidden><b>Simulated</b><span></span></p>
+      <div id="runs"></div>
+      <section class="group" id="proposals" hidden><h2>Proposals</h2></section>      <!-- waiting or running: at the top -->
+      <div id="lab" class="groups"></div>
+      <div id="rests"><section class="group" id="hold"><h2>Hold</h2>
+        <div id="holdtext">not read yet</div>
+        <progress id="progress" max="1" value="0" aria-label="Hold progress" hidden></progress>
+        <button id="stop" class="danger" type="button" hidden>Stop hold</button>
+      </section></div>
+      <section class="group" id="finished" hidden><h2>Last actions</h2></section>
+      <section class="group"><h2>System</h2>
+        <div id="system"></div>
+        <div class="row"><label for="model">AI</label>
+          <span class="pick"><select id="model"></select><button id="models" type="button" title="Read the model lists again">Refresh</button></span></div>
+        <div id="modeltext" role="status" hidden></div>
+      </section>
+    </aside>
   </div>
-  <span id="banner" class="chip" hidden>{{BANNER}}</span>
-  <span id="readonly" class="chip" hidden>read-only</span>
-  <span id="busy" class="chip" role="status" hidden></span>
-</header>
+</div>
+<div id="menu" role="menu" hidden><button type="button" role="menuitem">Rename</button><button type="button" role="menuitem" class="bad">Delete</button></div>
 <dialog id="confirm" aria-labelledby="ask">
   <p id="ask"></p>
-  <p id="asknote" class="note" hidden></p>
-  <div class="buttons"><button id="cancel" type="button" autofocus>Cancel</button><button id="yes" class="danger" type="button">Switch</button></div>
+  <p id="asknote" hidden></p>
+  <div class="buttons"><button id="cancel" type="button">Cancel</button><button id="yes" class="danger" type="button">Switch</button></div>
 </dialog>
-<main>
-  <section id="chat" class="card" aria-label="Chat">
-    <div id="messages" aria-live="polite"></div>
-    <form id="form">
-      <textarea id="input" rows="1" aria-label="Message" placeholder="Ask about the lab or ask for an action"></textarea>
-      <button id="send" class="primary" type="submit">Send</button>
-    </form>
-  </section>
-  <aside aria-label="Lab status">
-    <p id="error" class="problem" role="alert" hidden></p>
-    <p id="lost" class="problem" role="alert" hidden></p>
-    <section class="group card" id="proposals" hidden><h2>Proposals</h2></section>
-    <div id="lab" class="groups"></div>
-    <section class="group card" id="hold"><h2>Hold</h2>
-      <div id="holdtext">not read yet</div>
-      <progress id="progress" max="1" value="0" aria-label="Hold progress" hidden></progress>
-      <button id="stop" class="danger" type="button" hidden>Stop hold</button>
-    </section>
-    <section class="group card"><h2>System</h2>
-      <div id="system"></div>
-      <div class="row"><label for="model">AI</label>
-        <span class="pick"><select id="model"></select><button id="models" type="button" title="Read the model lists again">Refresh</button></span></div>
-      <div id="modeltext" class="meta" role="status" hidden></div>
-    </section>
-    <p id="note" class="note"></p>
-  </aside>
-</main>
 <script>
 // All text goes on the page with textContent: answers, results and arguments are never read as HTML.
 const TOKEN = "{{TOKEN}}", REFRESH_MS = {{REFRESH_MS}}, BUSY_REFRESH_MS = {{BUSY_REFRESH_MS}};
-const FINISHED_SHOWN = {{FINISHED_SHOWN}};
-const EXAMPLES = ["What is the status?", "Measure a map", "Focus on point 28", "Hold 20 °C for 10 minutes"];
+const FINISHED_SHOWN = {{FINISHED_SHOWN}}, DELETE_CHAT = "{{DELETE_CHAT}}";
+const EXAMPLES = ["What is the status?", "Measure a new map", "Check the map", "Focus on point 27"];
 const STATES = {waiting: "Waits for your decision", queued: "Approved, waits for the lab", running: "Running...",
-                done: "Done", failed: "Failed", rejected: "Rejected, nothing was run", cancelled: "Cancelled"};
+                done: "Done", failed: "Failed", rejected: "Rejected, nothing was run", cancelled: "Cancelled", expired: "Expired"};
 const $ = (id) => document.getElementById(id);
 const messages = $("messages"), input = $("input"), cards = new Map(), side = new Map();
 let switching = false, menuShown = "", lastModels = null;
+let openChat = null, chatsShown = "";      // the open chat's id, the version of the shown list
+let lastStatus = null;
 let waiting = false, thinking = null, timer = null, lastGood = null;
 
 function el(tag, cls, text) {
@@ -211,16 +326,19 @@ function show(role, text, notice, tools, error) {
   add(div);
 }
 
-// One proposal has a card in the chat and one in the side panel; both always show the same state.
+// One proposal has a card in the chat and one in the side panel; both always show the same state. A card of an earlier program
+// run (p.old) is only history: no buttons, and it is not in cards (its number may be used again).
 function makeCard(p) {
   const card = el("div", "proposal"), buttons = el("div", "buttons");
   card.append(el("div", "plan", p.plan), el("div", "meta", `${p.lab}, proposal ${p.id}, ${p.time}`), el("div", "state"));
+  if (p.note) card.insertBefore(el("div", "meta", p.note), card.lastChild);
   for (const [label, cls] of [["Approve", "approve"], ["Reject", ""]]) {
     const b = el("button", cls, label);
     b.type = "button";
     b.onclick = () => decide(p.id, label.toLowerCase());
     buttons.append(b);
   }
+  if (p.old) { paint(card, p); return card; }
   card.append(buttons);
   if (!cards.has(p.id)) cards.set(p.id, []);
   cards.get(p.id).push(card);
@@ -228,19 +346,99 @@ function makeCard(p) {
 }
 
 function setCards(p) {
-  for (const card of cards.get(p.id) || []) {
-    const key = `${p.state} ${p.text}`;                 // the text of a started hold changes when it ends
-    if (card.dataset.shown === key) continue;
-    card.dataset.shown = key;
-    card.className = "proposal " + p.state;
-    card.querySelector(".state").textContent = p.text && ["failed", "cancelled"].includes(p.state) ? p.text
-      : p.text && p.state !== "rejected" ? `${STATES[p.state]}. ${p.text}` : STATES[p.state];
-    for (const b of card.querySelectorAll("button")) b.disabled = p.state !== "waiting";
-    card.querySelector(".buttons").hidden = p.state !== "waiting";
-    if (p.state === "done" || p.state === "failed") {
-      const old = card.querySelector("details"), box = details([{title: p.tool, args: p.args, result: p.result}]);
-      if (old) { box.open = old.open; old.replaceWith(box); } else card.append(box);
-    }
+  if (!p.old) for (const card of cards.get(p.id) || []) paint(card, p);
+}
+
+const SVG = "http://www.w3.org/2000/svg";         // only the name of the drawing language, nothing is loaded
+function svg(tag, attributes, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// The camera picture of a focus, with a thin circle around the middle of the point's pixel.
+function pictureOf({png, width, height, row, col, note}, point) {
+  const box = el("figure", "picture"), frame = el("div", "frame"), img = el("img");
+  const circle = svg("svg", {viewBox: `0 0 ${width} ${height}`, "aria-hidden": "true"});
+  img.src = "data:image/png;base64," + png;
+  img.alt = `Camera picture of the focus on point ${point}, the point is circled`;
+  for (const cls of ["under", "ring"])
+    circle.append(svg("circle", {cx: col + 0.5, cy: row + 0.5, r: Math.max(0.68, 0.07 * width), class: cls}));
+  frame.append(img, circle);
+  frame.style.aspectRatio = `${width} / ${height}`;
+  const [value, how] = note.split("\n");
+  box.append(frame, el("b", "", `Point ${point}: ${value}`), el("span", "", how));
+  return box;
+}
+
+// The temperature graph: a line only between readings at most gap_s apart, so a missing reading is a gap; a single reading is a dot.
+const graph = el("figure", "graph"), GRAPH = {width: 268, height: 158, left: 48, right: 6, top: 10, bottom: 34};
+let graphAt = null;                               // the time under the mouse, in minutes ago
+function showGraph(g, simulated) {
+  const {width, height, left, right, top, bottom} = GRAPH, ago = (r) => (g.now - r[0]) / 60;
+  const good = g.readings.filter((r) => r[1] !== null && ago(r) <= g.minutes);
+  if (!good.length) { graph.replaceChildren(el("div", "none", "No readings yet")); return; }
+  const all = good.flatMap((r) => r[2] === null ? [r[1]] : [r[1], r[2]]);
+  let low = Math.min(...all), high = Math.max(...all);
+  const more = Math.max(0.05 * (high - low), (0.2 - (high - low)) / 2, 0);
+  low -= more; high += more;
+  const step = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20].find((s) => (high - low) / s <= 5) || 50;
+  const x = (min) => left + (1 - min / g.minutes) * (width - left - right), y = (T) => top + (high - T) / (high - low) * (height - top - bottom);
+  const plot = svg("svg", {viewBox: `0 0 ${width} ${height}`, role: "img"});
+  for (let i = Math.ceil(low / step); i * step <= high; i++)
+    plot.append(svg("line", {x1: left, x2: width - right, y1: y(i * step), y2: y(i * step), class: "grid"}),
+                svg("text", {x: left - 5, y: y(i * step) + 3.5, "text-anchor": "end"}, (i * step).toFixed(step < 0.1 ? 2 : 1)));
+  for (let min = 0; min <= g.minutes; min += 10)
+    plot.append(svg("text", {x: x(min), y: height - bottom + 14, "text-anchor": min ? "middle" : "end"}, min ? `-${min}` : "now"));
+  plot.append(svg("text", {x: (left + width - right) / 2, y: height - 4, "text-anchor": "middle"}, simulated ? "minutes (simulated time)" : "minutes"),
+              svg("text", {x: 9, y: (top + height - bottom) / 2, "text-anchor": "middle", transform: `rotate(-90 9 ${(top + height - bottom) / 2})`}, "°C"));
+  for (const [k, cls] of [[2, "target"], [1, "box"]]) {
+    let path = "", before = null;
+    g.readings.forEach((r, i) => {
+      if (r[k] === null || ago(r) > g.minutes) { before = null; return; }
+      const joined = before && r[0] - before[0] <= g.gap_s, next = g.readings[i + 1];
+      path += `${joined ? "L" : "M"}${x(ago(r)).toFixed(1)} ${y(r[k]).toFixed(1)}`;
+      if (!joined && !(next && next[k] !== null && next[0] - r[0] <= g.gap_s))
+        plot.append(svg("circle", {cx: x(ago(r)), cy: y(r[k]), r: 2, class: "dot " + cls}));
+      before = r;
+    });
+    plot.append(svg("path", {d: path, class: cls}));
+  }
+  const cross = svg("line", {y1: top, y2: height - bottom, class: "cross"}), legend = el("div", "legend");
+  const say = () => {                               // the last reading, or the one nearest to the mouse
+    const r = graphAt === null ? good[good.length - 1] : good.reduce((a, b) => Math.abs(ago(b) - graphAt) < Math.abs(ago(a) - graphAt) ? b : a);
+    const old = 60 * ago(r) > g.gap_s || graphAt !== null ? `${ago(r).toFixed(1)} min ago` : "";
+    legend.replaceChildren(el("span", "box", `Box ${r[1].toFixed(2)} °C`), ...(r[2] === null ? [] : [el("span", "target", `Target ${r[2].toFixed(2)} °C`)]),
+                           ...(old ? [el("span", "", old)] : []));
+    cross.style.display = graphAt === null ? "none" : "";
+    cross.setAttribute("x1", x(ago(r))); cross.setAttribute("x2", x(ago(r)));
+  };
+  plot.append(cross);
+  plot.onpointermove = (event) => {
+    const r = plot.getBoundingClientRect(), at = (event.clientX - r.left) / r.width * width;
+    graphAt = Math.min(g.minutes, Math.max(0, (1 - (at - left) / (width - left - right)) * g.minutes));
+    say();
+  };
+  plot.onpointerleave = () => { graphAt = null; say(); };
+  say();
+  plot.setAttribute("aria-label", `Box temperature and target, last ${g.minutes} minutes. ${legend.textContent}`);
+  graph.replaceChildren(legend, plot);
+}
+
+function paint(card, p) {
+  const key = `${p.state} ${p.text}`;                 // the text of a started hold changes when it ends
+  if (card.dataset.shown === key) return;
+  card.dataset.shown = key;
+  card.className = "proposal " + p.state;
+  card.querySelector(".state").textContent = p.text && ["failed", "cancelled", "expired"].includes(p.state) ? p.text
+    : p.text && p.state !== "rejected" ? `${STATES[p.state]}. ${p.text}` : STATES[p.state];
+  for (const b of card.querySelectorAll("button")) b.disabled = p.state !== "waiting";
+  if (card.querySelector(".buttons")) card.querySelector(".buttons").hidden = p.state !== "waiting";
+  if (p.state === "done" || p.state === "failed") {
+    const old = card.querySelector("details"), box = details([{title: p.tool, args: p.args, result: p.result}]);
+    if (old) { box.open = old.open; old.replaceWith(box); } else card.append(box);
+    if (p.picture && !card.closest("aside") && !card.querySelector("figure")) card.insertBefore(pictureOf(p.picture, p.args.point), box);
   }
 }
 
@@ -257,20 +455,91 @@ async function decide(id, action) {
 
 function showProposals(all) {
   const active = (p) => ["waiting", "queued", "running"].includes(p.state);
-  const finished = all.filter((p) => !active(p)).slice(-FINISHED_SHOWN), shown = new Set();
+  const finished = all.filter((p) => !active(p) && p.chat === openChat).slice(-FINISHED_SHOWN), shown = new Set();
   for (const p of all) {
     if (active(p) || finished.includes(p)) {
       shown.add(p.id);
-      if (!side.has(p.id)) { side.set(p.id, makeCard(p)); $("proposals").append(side.get(p.id)); }
+      if (!side.has(p.id)) side.set(p.id, makeCard(p));
+      const card = side.get(p.id), place = $(active(p) ? "proposals" : "finished");
+      if (card.parentElement !== place) place.append(card);
     }
     setCards(p);
   }
   for (const [id, card] of side) card.hidden = !shown.has(id);
-  $("proposals").hidden = !shown.size;
+  $("proposals").hidden = !all.some(active);
+  $("finished").hidden = !finished.length;
 }
 
+// The laser: the button and the last command in the header, the "on" card in the chat with its tick box.
+const laserCards = new Map();
+let laserMayBeOn = false, laserTick = "";
+
+function showLaser(laser) {
+  laserMayBeOn = laser.may_be_on;
+  laserTick = laser.tick;
+  $("lasertext").hidden = $("laseroff").hidden = !laser.button;
+  $("top").classList.toggle("laser", laser.button);
+  if ($("lasertext").textContent !== laser.text) $("lasertext").textContent = laser.text;
+  if ($("laserwarning").textContent !== laser.warning) $("laserwarning").textContent = laser.warning;
+  $("laserwarning").hidden = !laser.warning;
+  for (const c of laser.cards) if (laserCards.has(c.id)) paintLaser(laserCards.get(c.id), c);
+}
+
+function paintLaser(card, c) {
+  const text = {waiting: "Waits for your decision", sending: "Sending..."}[c.state] || c.text;
+  if (card.dataset.state === c.state + text) return;
+  card.dataset.state = c.state + text;
+  card.className = "proposal lasercard " + c.state;
+  card.querySelector(".state").textContent = text;
+  for (const part of card.querySelectorAll(".buttons, .tick")) part.hidden = c.state !== "waiting";
+  if (c.raw && c.state === "failed") card.append(details([{title: "Error text", result: c.raw}]));
+}
+
+// The card of an earlier program run (c.old) has no tick box and no buttons.
+function makeLaserCard(c) {
+  const card = el("div", "proposal lasercard"), buttons = el("div", "buttons"), label = el("label", "tick"), box = el("input");
+  const approve = el("button", "danger", "Approve: laser on"), reject = el("button", "", "Reject");
+  box.type = "checkbox";
+  box.checked = false;
+  approve.type = reject.type = "button";
+  approve.disabled = true;
+  box.onchange = () => { approve.disabled = !box.checked; };
+  const send = async (path, body) => {
+    approve.disabled = reject.disabled = true;
+    try { await api(path, body); }
+    catch (e) { card.querySelector(".state").textContent = e.message; }
+    approve.disabled = !box.checked;
+    reject.disabled = false;
+    refresh();
+  };
+  approve.onclick = () => send(`/api/laser/${c.id}/approve`, {ticked: box.checked});
+  reject.onclick = () => send(`/api/laser/${c.id}/reject`, {});
+  label.append(box, el("span", "", laserTick));
+  buttons.append(approve, reject);
+  card.append(el("div", "plan", "Switch the REAL laser on (Class 4)"), el("div", "meta", `Real lab, ${c.time}`));
+  if (c.old) card.append(el("div", "state"));
+  else { card.append(label, el("div", "state"), buttons); laserCards.set(c.id, card); }
+  paintLaser(card, c);
+  return card;
+}
+
+$("laseroff").onclick = async () => {
+  $("lasertext").textContent = "Sending: off...";
+  try { const r = await api("/api/laser/off", {}); show("lab", r.text, "", [], r.ok ? "" : r.raw); }
+  catch (e) { show("lab", `Laser off: ${e.message}. The laser may still be on. Switch it off by hand now.`); }
+  refresh();
+};
+
 function showStatus(s) {
+  showLaser(s.laser);
+  if (s.chat.id !== openChat && !waiting) loadChat().then((loaded) => loaded && refresh());        // opened in another tab, or the lab was switched
+  $("otherlab").hidden = !s.chat.note;
+  $("otherlab").firstChild.textContent = s.chat.note;
+  $("chatsproblem").hidden = !s.chats_problem;
+  $("chatsproblem").textContent = s.chats_problem;
+  if (`${s.chats} ${s.chat.id}` !== chatsShown) showChats(s.chat.id);
   document.body.className = s.lab;
+  $("title").textContent = $("title").title = s.chat.title || "New chat";
   for (const lab of ["sim", "real"]) $("to-" + lab).setAttribute("aria-pressed", s.lab === lab);
   $("banner").textContent = s.banner;
   $("banner").hidden = s.lab === "sim" || !s.optics_fake;      // the real box with the fake SLM and camera
@@ -280,9 +549,10 @@ function showStatus(s) {
   $("busy").hidden = !s.busy;
   $("busy").textContent = s.busy ? `${s.busy}, status ${Math.round(s.age_s)} s old` : "";
   if (thinking) thinking.textContent = s.busy ? `Thinking... (lab ${s.busy})` : "Thinking...";
-  $("note").textContent = s.note;
+  $("note").hidden = !s.note;
+  $("note").lastChild.textContent = s.note;
   const groups = s.panel.map((group) => {
-    const box = el("section", "group card");
+    const box = el("section", "group");
     box.append(el("h2", "", group.title));
     for (const r of group.rows) {
       const line = el("div", "row" + (r.warn ? " warn" : ""));
@@ -293,12 +563,40 @@ function showStatus(s) {
   });
   $("system").replaceChildren(...groups.pop().querySelectorAll(".row"));    // Temperature, Map and focus, (Hold), System
   showModels(s.models);
+  showGraph(s.graph, s.lab === "sim");
+  groups[0].append(graph);
   $("lab").replaceChildren(...groups);
   $("holdtext").textContent = s.hold.text;
   $("progress").hidden = $("stop").hidden = !s.hold.running;
   $("progress").value = s.hold.progress;
+  $("hold").classList.toggle("running", s.hold.running);
+  const place = $(s.hold.running ? "runs" : "rests");      // a running hold is at the top of the panel, so Stop is in view
+  if ($("hold").parentElement !== place) place.append($("hold"));
   showProposals(s.proposals);
+  lastStatus = s;
+  showStrips();
 }
+
+// With a closed status panel a waiting card and a running hold are shown above the message box; a laser card (only in the chat)
+// always.
+function showStrips() {
+  if (!lastStatus) return;
+  const closed = document.body.dataset.panel === "closed", hold = lastStatus.hold;
+  const n = (closed ? lastStatus.pending.length : 0), laser = lastStatus.laser.cards.some((c) => c.state === "waiting");
+  const atEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
+  $("holdstrip").hidden = !(closed && hold.running);
+  $("holdstrip").firstChild.textContent = hold.text;
+  $("waitstrip").hidden = !n && !laser;
+  $("waitstrip").firstChild.textContent = [n ? `${n} card${n > 1 ? "s wait" : " waits"} for your decision` : "", laser ? "A laser card waits" : ""]
+    .filter(Boolean).join(". ");
+  if (atEnd) messages.scrollTop = messages.scrollHeight;
+}
+$("showcard").onclick = () => {
+  const card = [...messages.querySelectorAll(".proposal.waiting")].pop();
+  if (!card) return;
+  card.scrollIntoView({block: "center"});
+  card.querySelector("input, button").focus();
+};
 
 // The menu is rebuilt only when it changed, so an open menu stays open during the refreshes.
 function showModels(models) {
@@ -352,8 +650,8 @@ async function modelCall(text, path, body, done, inChat) {
 }
 
 function lock() {
-  $("send").disabled = waiting || switching;
-  $("model").disabled = $("models").disabled = $("to-sim").disabled = $("to-real").disabled = waiting || switching;
+  for (const b of $("chatlist").querySelectorAll("button")) b.disabled = waiting || switching;
+  $("newchat").disabled = $("newicon").disabled = $("newhere").disabled = $("model").disabled = $("models").disabled = $("to-sim").disabled = $("to-real").disabled = waiting || switching;
 }
 
 async function refresh() {
@@ -365,9 +663,10 @@ async function refresh() {
     lastGood = Date.now();
     $("error").hidden = true;
     setOld(false);
-    fast = fast || s.busy || s.hold.running || s.proposals.some((p) => p.state === "queued" || p.state === "running");
+    fast = fast || s.busy || s.laser.sending || s.laser.cards.some((c) => c.state === "waiting" || c.state === "sending") || s.hold.running || s.proposals.some((p) => p.state === "queued" || p.state === "running");
   } catch (e) {
-    $("error").textContent = `${e.message}. ` + (lastGood ? `The values below are ${Math.round((Date.now() - lastGood) / 1000)} s old.` : "No status.");
+    $("error").textContent = `${e.message}. ` + (lastGood ? `The values below are ${Math.round((Date.now() - lastGood) / 1000)} s old.` : "No status.")
+      + (laserMayBeOn ? " The laser may still be on: check it yourself." : "");
     $("error").hidden = false;
     setOld(true);
   }
@@ -389,19 +688,31 @@ function setWaiting(on) {
 function showAnswer(role, r) {
   show(role, r.answer, r.notice, r.tools, r.error);
   for (const t of r.tools || []) if (t.proposal) { add(makeCard(t.proposal)); setCards(t.proposal); }
+  if (r.laser_card) add(makeLaserCard(r.laser_card));
 }
 
 $("form").onsubmit = async (event) => {
   event.preventDefault();
   const message = input.value.trim();
-  if (!message || waiting || switching) return;
+  if (!message) return;
+  if (waiting || switching) {                 // only a laser message is answered now, e.g. "laser off"
+    input.value = "";
+    fit();
+    try { const r = await api("/api/chat", {message, laser_only: true, chat: openChat}); show("user", message); showAnswer("assistant", r); }
+    catch (e) {
+      show("lab", `Not sent: ${e.message}`);
+      if (!input.value) { input.value = message; fit(); }
+    }
+    refresh();
+    return;
+  }
   input.value = "";
   fit();
   show("user", message);
   setWaiting(true);
   refresh();
   try {
-    const r = await api("/api/chat", {message});
+    const r = await api("/api/chat", {message, chat: openChat});
     setWaiting(false);
     showAnswer("assistant", r);
   } catch (e) {
@@ -440,27 +751,205 @@ async function switchLab(lab, confirmed) {
   checking.remove();
   switching = false;
   lock();
-  if (r.ask) {
-    $("ask").textContent = r.ask;
-    $("asknote").textContent = r.note;
-    $("asknote").hidden = !r.note;
-    $("confirm").showModal();
-    return;
-  }
-  show("assistant", r.text, "", [], r.error);
+  if (r.ask) return question(r.ask, r.note, "Switch", () => switchLab("real", true), true);
+  if (!r.changed) show("assistant", r.text, "", [], r.error);      // a switch opens a new chat that says it
   refresh();
+}
+
+// A question with Cancel and one button; not modal, so Laser off and Stop hold work while it is open.
+let onYes = null, askedFrom = null;
+function question(text, note, label, run, real = false) {
+  $("confirm").classList.toggle("toreal", real);
+  askedFrom = document.activeElement;
+  $("ask").textContent = text;
+  $("asknote").textContent = note;
+  $("asknote").hidden = !note;
+  $("yes").textContent = label;
+  onYes = run;
+  $("confirm").close();
+  $("confirm").show();
+  $("cancel").focus();
 }
 $("to-sim").onclick = () => switchLab("sim", false);
 $("to-real").onclick = () => switchLab("real", false);
-$("cancel").onclick = () => $("confirm").close();
-$("yes").onclick = () => { $("confirm").close(); switchLab("real", true); };
+$("cancel").onclick = () => { $("confirm").close(); if (askedFrom && askedFrom.isConnected) askedFrom.focus(); };
+$("yes").onclick = () => { $("confirm").close(); onYes(); };
 
-$("stop").onclick = async () => {
-  $("stop").disabled = true;
+// The saved chats. Opening one only shows its messages: it switches no lab and starts nothing.
+async function loadChat() {
+  let r;
+  try { r = await api("/api/history"); } catch (e) { return false; }      // refresh() shows the problem
+  if (r.chat.id === openChat) return false;
+  openChat = r.chat.id;
+  messages.replaceChildren();
+  for (const map of [cards, side, laserCards]) map.clear();
+  for (const card of document.querySelectorAll("#proposals .proposal, #finished .proposal")) card.remove();
+  if (!r.history.length) welcome();
+  for (const m of r.history) if (!m.decision) showAnswer(m.role, {answer: m.text, ...m});      // a decision is on the proposal's card
+  return true;
+}
+
+async function chatCall(path, body) {
+  if (waiting || switching) return;
+  try { await api(path, body); }
+  catch (e) { show("lab", e.message); }
+  await loadChat();
+  refresh();
+}
+
+// "26 December", with the year if it is not this one; always in English, in the computer's local time.
+function dayTitle(at) {
+  const year = at.getFullYear() === new Date().getFullYear() ? {} : {year: "numeric"};
+  return at.toLocaleDateString("en-GB", {day: "numeric", month: "long", ...year});
+}
+
+async function showChats(open) {
+  if ($("chatlist").querySelector("input") || !$("menu").hidden) return;      // a title is being typed, a menu is open
+  let r;
+  try { r = await api("/api/chats"); } catch (e) { return; }
+  chatsShown = `${r.version} ${open}`;
+  const midnight = new Date().setHours(0, 0, 0, 0), parts = [];
+  let last = "";
+  for (const c of r.chats) {
+    const at = 1000 * c.updated;
+    const day = at >= midnight ? "Today" : at >= new Date(midnight - 1).setHours(0, 0, 0, 0) ? "Yesterday" : dayTitle(new Date(at));
+    if (day !== last) parts.push(el("h2", "", day));
+    last = day;
+    parts.push(chatLine(c, open, new Date(at)));
+  }
+  $("chatlist").replaceChildren(...parts);
+  lock();
+}
+
+function chatLine(c, open, at) {
+  const line = el("div", "saved" + (c.id === open ? " open" : "")), pick = el("button", "pick"), more = el("button", "more", "\u22ef");
+  pick.type = more.type = "button";
+  pick.title = `${c.title}\n${at.toLocaleString([], {day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"})}`;
+  if (c.id === open) pick.setAttribute("aria-current", "true");
+  pick.append(el("span", "title", c.title), el("span", "tag" + (c.lab === "real" ? " reallab" : ""), c.lab === "real" ? "Real" : "Sim"));
+  pick.onclick = () => { closeOver(); chatCall(`/api/chats/${c.id}/open`, {}); };
+  more.setAttribute("aria-label", `Rename or delete: ${c.title}`);
+  more.setAttribute("aria-haspopup", "menu");
+  more.onclick = () => openMenu(more, [() => rename(line, pick, c), () => question(DELETE_CHAT, c.title, "Delete", () => chatCall(`/api/chats/${c.id}/delete`, {}))]);
+  line.append(pick, more);
+  return line;
+}
+
+// The small menu of a chat: arrow keys, Enter, Escape; a click elsewhere closes it.
+let menuFrom = null;
+function openMenu(from, runs) {
+  const menu = $("menu"), at = from.getBoundingClientRect(), items = [...menu.querySelectorAll("button")];
+  menuFrom = from;
+  menu.hidden = false;
+  menu.style.left = `${Math.max(8, at.right - menu.offsetWidth)}px`;
+  menu.style.top = `${Math.min(at.bottom + 2, innerHeight - menu.offsetHeight - 8)}px`;
+  items.forEach((b, i) => { b.onclick = () => { closeMenu(true); runs[i](); }; });
+  items[0].focus();
+}
+function closeMenu(back) {
+  if ($("menu").hidden) return;
+  $("menu").hidden = true;
+  if (back && menuFrom.isConnected) menuFrom.focus();
+}
+$("menu").onkeydown = (event) => {
+  const items = [...$("menu").querySelectorAll("button")], i = items.indexOf(document.activeElement);
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); items[(i + 1) % 2].focus(); }
+  if (event.key === "Tab") closeMenu(true);
+};
+
+function rename(line, pick, c) {
+  const box = el("input");
+  let done = false;
+  const end = (save) => {
+    if (done) return;
+    done = true;
+    box.remove();
+    pick.hidden = false;
+    chatsShown = "";
+    if (save && box.value.trim() && box.value !== c.title) chatCall(`/api/chats/${c.id}/rename`, {title: box.value});
+    else refresh();
+  };
+  box.value = c.title;
+  box.setAttribute("aria-label", "New title");
+  box.onblur = () => end(true);
+  box.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.isComposing) end(true);
+    if (event.key === "Escape") end(false);
+  };
+  pick.hidden = true;
+  line.prepend(box);
+  box.focus();
+  box.select();
+}
+
+$("newchat").onclick = $("newicon").onclick = $("newhere").onclick = async () => {
+  closeOver();
+  await chatCall("/api/chats/new", {});
+  input.focus();
+};
+
+// The sidebar and the status panel. Wanted: what the user chose for a wide window (remembered). The chat keeps CHAT_PX: if there is no
+// room, first the panel closes, then the sidebar; opened by hand they then lie over the chat (over: which one).
+const SIDE_PX = 260, PANEL_PX = 300, CHAT_PX = 420;
+const kept = (name, value) => {
+  try {
+    if (value !== undefined) localStorage.setItem(name, value);
+    return localStorage.getItem(name);
+  } catch (e) { return null; }      // not remembered
+};
+const wanted = {side: kept("side") !== "closed", panel: kept("panel") !== "closed"};
+let over = "";
+function fits(which) {
+  if (which === "side") return innerWidth >= SIDE_PX + CHAT_PX;
+  return innerWidth >= PANEL_PX + CHAT_PX + (wanted.side && fits("side") ? SIDE_PX : 0);
+}
+function layout() {
+  for (const which of ["side", "panel"]) {
+    if (over === which && fits(which)) over = "";
+    document.body.dataset[which] = over === which ? "over" : wanted[which] && fits(which) ? "docked" : "closed";
+  }
+  $("openside").setAttribute("aria-expanded", document.body.dataset.side !== "closed");
+  $("togglepanel").setAttribute("aria-expanded", document.body.dataset.panel !== "closed");
+  document.documentElement.style.setProperty("--top", `${$("work").getBoundingClientRect().top}px`);
+  fit();
+  showStrips();
+}
+function toggle(which) {
+  if (fits(which)) { wanted[which] = !wanted[which]; kept(which, wanted[which] ? "open" : "closed"); }
+  else over = over === which ? "" : which;
+  layout();
+}
+function closeOver() { if (over) { over = ""; layout(); } }
+$("closeside").onclick = () => { toggle("side"); $("openside").focus(); };
+$("openside").onclick = () => { toggle("side"); if (document.body.dataset.side !== "closed") $("closeside").focus(); };
+$("togglepanel").onclick = () => toggle("panel");
+document.addEventListener("pointerdown", (event) => {
+  if (!$("menu").contains(event.target)) closeMenu(false);
+  if ($("chat").contains(event.target)) closeOver();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!$("menu").hidden) closeMenu(true);
+  else if ($("confirm").open) $("cancel").click();
+  else closeOver();
+});
+window.onresize = layout;
+new ResizeObserver(layout).observe($("work"));      // also when a warning above it comes or goes
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  for (const b of $("theme").children) b.setAttribute("aria-pressed", b.dataset.set === theme);
+}
+for (const b of $("theme").children) b.onclick = () => { setTheme(b.dataset.set); kept("theme", b.dataset.set); };
+setTheme(document.documentElement.dataset.theme);
+layout();
+
+$("stop").onclick = $("stop2").onclick = async () => {
+  $("stop").disabled = $("stop2").disabled = true;
   $("holdtext").textContent = "Stopping...";
   try { show("lab", (await api("/api/stop_hold", {})).text); }
   catch (e) { show("lab", `Stop hold: ${e.message}`); }
-  $("stop").disabled = false;
+  $("stop").disabled = $("stop2").disabled = false;
   refresh();
 };
 
@@ -471,21 +960,21 @@ function welcome() {
   for (const text of EXAMPLES) {
     const b = el("button", "", text);
     b.type = "button";
-    b.onclick = () => { input.value = text; fit(); input.focus(); };
+    b.onclick = () => {                       // sent like a typed message; what is already typed stays
+      if (waiting || switching) return;
+      const typed = input.value;
+      input.value = text;
+      $("form").requestSubmit();
+      input.value = typed;
+      fit();
+    };
     examples.append(b);
   }
   box.append(examples);
   messages.append(box);
 }
 
-(async () => {
-  welcome();
-  try {
-    for (const m of (await api("/api/history")).history)
-      if (!m.decision) showAnswer(m.role, {answer: m.text, ...m});      // a decision is on the proposal's card
-  } catch (e) { /* refresh() shows the problem */ }
-  refresh();
-})();
+refresh();      // its first status opens the chat
 </script>
 </body>
 </html>

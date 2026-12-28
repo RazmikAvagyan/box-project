@@ -24,7 +24,7 @@ from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from agents.core.safe_lab import SafeLab
+from agents.core.safe_lab import ControlOffError, SafeLab
 from config import LAB_LIMITS
 
 
@@ -47,17 +47,23 @@ class Team:
         self.lab, self.task, self.temperature_agent, self.analyst = lab, task, temperature_agent, analyst
         self.findings = []
         self.max_errors, self.errors, self.stopped = max_errors, 0, False
+        self.stays_off = False                     # a person chose "off": the safe state keeps it
         self.n_ticks, self.step_s = n_ticks, step_s
         self.graph = self._build_graph()
 
     def failed(self, where: str, error: Exception) -> None:
-        """A hardware error: warning note, safe state (control on, target kept), count it; stop after max_errors."""
+        """A hardware error: warning note, safe state (control on, target kept; a person's "off" stays, noted once), count it;
+        stop after max_errors."""
         self.errors += 1
         team = SafeLab(self.lab, "team", role="operator")
         try:
-            team.note(f"hardware error in {where}: {type(error).__name__}: {error}; safe state: control on, target kept "
+            team.note(f"hardware error in {where}: {type(error).__name__}: {error}; safe state: {'' if self.stays_off else 'control on, '}target kept "
                       f"(error {self.errors} of at most {self.max_errors})", level="warning")
-            team.set_control(True)
+            if not self.stays_off:
+                team.set_control(True)
+        except ControlOffError as error:
+            self.stays_off = True
+            team.note(f"safe state: {error}")
         except Exception as second:
             print(f"team: the safe state failed too ({type(second).__name__}: {second})")
         if self.errors >= self.max_errors:
@@ -309,4 +315,18 @@ if __name__ == "__main__":
             assert "run stopped" in notes[-1]["text"]
         else:
             assert r["errors"] == 1 and len(r["t_s"]) == n_ticks - 1      # only the failing tick has no record
+    # Hardware errors while a person's "off" is set: it stays off, one note, and the errors are counted as before.
+    class OffLab(BrokenLab):
+        def measure_map(self):
+            if getattr(self, "maps", 0) == 4:            # just before the first failing one
+                self.set_mode("off")
+            return super().measure_map()
+    state = LabState(":memory:")
+    r = loop.run_team(state=state, brain="rules", duration_s=2400, switches={"use_analyst": False}, lab_class=OffLab,
+                      run_name="chosen_off_test")
+    notes = [n["text"] for n in state.query("SELECT text FROM notes WHERE actor = 'team'")]
+    print(f"off chosen by a person: errors {r['errors']}, mode {r['api'].get_status()['mode']}, notes {notes}")
+    assert r["errors"] == LAB_LIMITS["max_errors"] and r["api"].get_status()["mode"] == "off"
+    assert sum("control stays off" in n for n in notes) == 1
+    assert len(state.query("SELECT text FROM notes WHERE text LIKE '%control not switched on%'")) <= 1
     print("team.py self-test passed")

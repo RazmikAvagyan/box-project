@@ -36,7 +36,7 @@ from agents.core.lab_api import LabError
 from real_lab.hardware import FakeSLM, Camera, SLM, measure, reference_frame, warm_up
 from real_lab import device_lock, hardware, plot_drift
 from real_lab import room as rooms
-from real_lab.lab import BoxReader
+from real_lab.lab import OFF_AT_START, BoxReader, mode_at_start
 from real_lab.logger import get_json, read_room
 
 COLUMNS = ["t_s", "slm_C", "box_C", "box_duty", "room_C", "room_probe_C", "mean", "corr"]
@@ -80,6 +80,8 @@ def run(duration_s: float, interval_s: float, fake: bool | None = None,
                 lambda: get_json(url, SETTINGS["read_timeout_s"]), REAL_BOX["max_box_misses"],
                 lambda text: print(f"WARNING {text}"))
             warm_up(slm, camera)
+            if url and mode_at_start(url) == "off":       # the drift run does not need the cooler
+                print(f"note: {OFF_AT_START}")
             reference = reference_frame(HARDWARE)
             t0 = time.monotonic()
             while time.monotonic() - t0 < duration_s:

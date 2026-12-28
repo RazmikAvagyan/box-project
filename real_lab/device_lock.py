@@ -196,6 +196,7 @@ def start(controls: bool = True) -> None:
 
 
 if __name__ == "__main__":
+    import signal
     import subprocess
     import tempfile
 
@@ -207,7 +208,8 @@ if __name__ == "__main__":
         from real_lab import device_lock as lock
         lock.FILE = file
         clean = {**{k: v for k, v in os.environ.items() if k != TOKEN}, "DEVICE_LOCK_FILE": str(file)}
-        HOLD = "import sys; from real_lab import device_lock as d; d.start(); print('has it', flush=True); sys.stdin.read()"
+        # Every child tells its own process id: with a Windows .venv, Popen.pid is only the starter of the real Python.
+        HOLD = "import os, sys; from real_lab import device_lock as d; d.start(); print(os.getpid(), flush=True); sys.stdin.read()"
 
         def child(code: str = HOLD, env: dict = clean) -> subprocess.Popen:
             return subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -215,13 +217,13 @@ if __name__ == "__main__":
 
         # Two programs at once: the second one says who and since when; a crash of the first one frees the lock.
         first = child()
-        assert first.stdout.readline() == "has it\n"
+        first_pid = int(first.stdout.readline())
         second = child()
         out, err = second.communicate(timeout=30)
         print(f"second program: exit {second.returncode}, {err.strip()}")
-        assert second.returncode == 1 and not out and f"(process {first.pid}) since 20" in err
-        assert lock.holder()["pid"] == first.pid
-        first.kill()
+        assert second.returncode == 1 and not out and f"(process {first_pid}) since 20" in err
+        assert lock.holder()["pid"] == first_pid
+        os.kill(first_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         first.communicate()
         assert lock.holder() is None and file.exists(), "a killed program frees the lock"
 
@@ -233,13 +235,14 @@ if __name__ == "__main__":
         assert stranger.wait(30) == 1, "still held by the second part"
         stranger.communicate()
         ours = child(env={**os.environ, "DEVICE_LOCK_FILE": str(file)})
-        assert ours.stdout.readline() == "has it\n", "a child of the holder must not be blocked"
+        ours_pid = int(ours.stdout.readline() or 0)
+        assert ours_pid, "a child of the holder must not be blocked"
         assert lock._info()["pid"] == os.getpid()
         b.release()                                   # the parent is done, the child still works: it takes the lock over
         end = time.monotonic() + 10
-        while (lock.holder() or {}).get("pid") != ours.pid and time.monotonic() < end:
+        while (lock.holder() or {}).get("pid") != ours_pid and time.monotonic() < end:
             time.sleep(0.05)
-        assert lock.holder()["pid"] == ours.pid and TOKEN not in os.environ
+        assert lock.holder()["pid"] == ours_pid and TOKEN not in os.environ
         try:
             lock.acquire()
             raise AssertionError("the child's lock must block a later program")

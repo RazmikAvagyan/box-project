@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ def stand_in_program(tmp: Path, box_url: str, argv: list[str]) -> None:
     import socket
 
     import config
+    print(f"process {os.getpid()}", file=sys.stderr, flush=True)      # stdout may carry MCP messages
     real_connect = socket.socket.connect
 
     def connect(self, address):
@@ -141,19 +143,21 @@ def main() -> None:
             until(lambda: "eta" in run.path.read_text(), "the first step of the run")
             devices, posts = opened(), list(server.posts)
             holder = device_lock.holder()
-            assert holder["pid"] == run.pid and holder["program"] == RUN[0], holder
+            # Its own word: with a Windows .venv, Popen.pid is only the starter of the real Python.
+            run_pid = int(run.path.read_text().split(maxsplit=2)[1])
+            assert holder["pid"] == run_pid and holder["program"] == RUN[0], holder
             logger = child(["real_lab.logger"])
             others = [child(argv, argv[0] + "_second") for argv in PROGRAMS]
             for argv, other in zip(PROGRAMS, others):
                 out = end(other, "y\ny\n")
                 print(f"during the run, {argv[0]}: exit {other.returncode}, {out.strip().splitlines()[-1]}")
-                assert other.returncode == 1 and f"in use by {RUN[0]} (process {run.pid}) since {holder['since']}" in out, out
+                assert other.returncode == 1 and f"in use by {RUN[0]} (process {run_pid}) since {holder['since']}" in out, out
             assert opened() == devices and server.posts == posts, "a refused program touched a device"
             rows = lambda: sum(len(f.read_text().splitlines()) - 1 for f in (tmp / "logger").glob("*.csv"))
             until(lambda: rows() >= 2, "two logger rows during the run")
             assert run.poll() is None and logger.poll() is None
             print(f"during the run, real_lab.logger: {rows()} rows, not blocked")
-            run.kill()
+            os.kill(run_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             run.communicate()
             assert device_lock.holder() is None and logger.poll() is None, "a killed run frees the devices, the logger holds nothing"
             print("run killed: the devices are free")

@@ -2,7 +2,7 @@
 lab_api.py - the lab interface every lab provides, and the simulated lab.
 
 Lab is the interface (the agents use nothing else, always through agents.core.safe_lab.SafeLab): wait, clock,
-get_temperature, get_status, set_target, set_control, set_pid, set_duty, measure_map, check_map, focus, note, actor, run_id, plus
+get_temperature, get_status, set_target, set_control, set_mode, set_pid, set_duty, measure_map, check_map, focus, note, actor, run_id, plus
 truth() (the true temperature, for plots only: on the simulated lab, None on a real one), get_log() and n_points (the
 camera points, None if unknown). Two labs implement it: SimLab here and real_lab.lab.RealLab (the real box).
 A hardware failure raises LabError; the team graph puts the lab in its safe state and goes on.
@@ -22,14 +22,15 @@ Row convention (as in lab.py): E_out = E_in @ X, (L x M) = (L x N) @ (N x M).
 
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
 
 import numpy as np
 
-from agents.core.safe_lab import duty_outside, pid_outside
+from agents.core.safe_lab import CONTROL_OFF, MODES, ControlOffError, duty_outside, pid_outside
 from box_simulation import thermostat
-from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, REAL_WARM, STATE
+from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, REAL_BOX, REAL_WARM, STATE
 from optics_simulation import ggs, lab, metrics
 
 SETTINGS = {**DRIFT_TEST, **LAB_API}   # same lab, camera, GGS, box and sample settings as drift_test
@@ -47,6 +48,9 @@ class ReadOnlyError(LabError):
 class Lab(ABC):
     """The interface of every lab. Attributes: clock (lab time in s), actor (who acts now, written to the database),
     run_id (the run in the lab database, or None), n_points (camera points, or None if unknown)."""
+
+    last_focus_image = None     # the camera picture the last focus took itself, only for looking: {"point", "values" (H x W), "row",
+                                # "col" (the point's pixel), "divisor" (exposure = normal / divisor)}; None without one
 
     def __init__(self):
         self.actor, self.run_id, self.n_points, self.log = "operator", None, None, []
@@ -91,19 +95,38 @@ class Lab(ABC):
 
     @abstractmethod
     def get_status(self) -> dict:
-        """Time, Kalman temperature, target, control, duty, map age (s), last check_map value and last eta."""
+        """Time, Kalman temperature, target, control (own control on), mode ("off" / "pid" / "pid_kalman"), manual (manual
+        cooler power active), kp, ki, kd, duty, map age (s), last check_map value and last eta."""
+
+    def confirm(self, wanted: dict) -> dict:
+        """Read the status again (REAL_BOX confirm_reads times at most, nothing is sent): are the values of wanted (keys
+        of get_status) really there? {"confirmed": bool, "read": the values read, None without an answer}."""
+        for k in range(REAL_BOX["confirm_reads"]):
+            if k:
+                time.sleep(REAL_BOX["confirm_wait_s"])
+            status = self.read_status()
+            read = None if status.get("reading_error") else {key: status.get(key) for key in wanted}
+            if read is not None and all(_same(key, read[key], value) for key, value in wanted.items()):
+                return {"confirmed": True, "read": read}
+        return {"confirmed": False, "read": read}
 
     @abstractmethod
-    def set_target(self, T: float) -> None:
-        """New box target in C."""
+    def set_target(self, T: float) -> dict:
+        """New box target in C. Returns confirm()."""
 
     @abstractmethod
-    def set_control(self, on: bool) -> None:
-        """Switch the PID on or off."""
+    def set_control(self, on: bool) -> dict:
+        """Switch the box's own control on or off; off also ends manual cooler power. On only undoes an off of this method:
+        after set_mode("off"), a person's choice, it raises ControlOffError. Returns confirm()."""
 
     @abstractmethod
-    def set_pid(self, kp: float, ki: float, kd: float) -> None:
-        """New PID gains of the box (ValueError outside LAB_LIMITS pid_limits)."""
+    def set_mode(self, mode: str) -> dict:
+        """The box's own control: "off" (also ends manual cooler power), "pid" (on the raw temperature) or "pid_kalman" (on
+        the filtered one); ValueError for another word. Returns confirm()."""
+
+    @abstractmethod
+    def set_pid(self, kp: float, ki: float, kd: float) -> dict:
+        """New PID gains of the box (ValueError outside LAB_LIMITS pid_limits). Returns confirm()."""
 
     @abstractmethod
     def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
@@ -125,6 +148,15 @@ class Lab(ABC):
     @abstractmethod
     def note(self, text: str, level: str = "info") -> None:
         """A note ("info" or "warning") in the log and the lab database."""
+
+
+def _same(key: str, read, wanted) -> bool:
+    """Does a value read from the box fit the one sent? The box gives the target with 2 decimals, a gain with 6 digits."""
+    if read is None:
+        return False
+    if key == "target":
+        return abs(read - wanted) < 0.0051
+    return math.isclose(read, wanted, rel_tol=1e-5) if isinstance(wanted, float) else read == wanted
 
 
 class SimLab(Lab):
@@ -175,6 +207,7 @@ class SimLab(Lab):
 
         self.actor = "operator"
         self.state = state
+        self._chosen_off = False                          # set_mode("off"): set_control(True) may not undo it
         self.run_id = None if state is None else state.start_run(run_name, seed, s)
 
         self.X_est = None
@@ -227,26 +260,53 @@ class SimLab(Lab):
         self._log(f"get_temperature kalman {reading['kalman']:.3f} raw {reading['raw']:.3f}")
         return reading
 
-    def set_target(self, T: float) -> None:
+    def set_target(self, T: float) -> dict:
         """New box target in C."""
         self.box.target = T
         self._log(f"set_target {T:g}")
         self._record(self.clock, "set_target", {"T": T}, None)
+        return self.confirm({"target": T})
 
-    def set_control(self, on: bool) -> None:
+    def set_control(self, on: bool) -> dict:
         """Switch the PID on or off (off: duty 0, the box drifts toward room temperature)."""
+        if on and self._chosen_off:
+            raise ControlOffError(CONTROL_OFF)
         self.box.control = on
+        if not on:
+            self.box.set_manual(-1, 0)
         self._log(f"set_control {'on' if on else 'off'}")
         self._record(self.clock, "set_control", {"on": on}, None)
+        return self.confirm({"control": on} if on else {"mode": "off", "manual": False})
 
-    def set_pid(self, kp: float, ki: float, kd: float) -> None:
-        """New PID gains (ValueError outside LAB_LIMITS pid_limits); the error sum is kept, as the box firmware
-        keeps it [estimate: the firmware code was not checked]."""
+    def set_mode(self, mode: str) -> dict:
+        """The box's own control as in the firmware: "pid" gets the raw reading, "pid_kalman" the filtered one; the error
+        sum starts again. "off" also ends manual cooler power."""
+        if mode not in MODES:
+            raise ValueError(f"set_mode: unknown mode {mode!r}, expected one of {MODES}")
+        if mode != self._mode():
+            self.box.pid.reset()
+        self.box.control, self._chosen_off = mode != "off", mode == "off"
+        if mode == "off":
+            self.box.set_manual(-1, 0)
+        else:
+            self.box.use_kalman = mode == "pid_kalman"
+        self._log(f"set_mode {mode}")
+        self._record(self.clock, "set_mode", {"mode": mode}, None)
+        return self.confirm({"mode": mode, **({"manual": False} if mode == "off" else {})})
+
+    def _mode(self) -> str:
+        """The mode of the simulated box."""
+        return "off" if not self.box.control else "pid_kalman" if self.box.use_kalman else "pid"
+
+    def set_pid(self, kp: float, ki: float, kd: float) -> dict:
+        """New PID gains (ValueError outside LAB_LIMITS pid_limits); the error sum is kept (the box's firmware clears it,
+        here and at a new target; left as it is, so that older results stay the same)."""
         if pid_outside(kp, ki, kd):
             raise ValueError(f"set_pid: {pid_outside(kp, ki, kd)}")
         self.box.pid.Kp, self.box.pid.Ki, self.box.pid.Kd = kp, ki, kd
         self._log(f"set_pid {kp:g}/{ki:g}/{kd:g}")
         self._record(self.clock, "set_pid", {"kp": kp, "ki": ki, "kd": kd}, None)
+        return self.confirm({"kp": float(kp), "ki": float(ki), "kd": float(kd)})
 
     def set_duty(self, duty: int, timeout_s: float = 10) -> dict:
         """Manual cooler power for timeout_s of lab time, then the simulated PID again; -1 cancels (ValueError outside
@@ -292,12 +352,21 @@ class SimLab(Lab):
         self._record(t_start, "check_map", {}, self.last_check)
         return self.last_check
 
+    @staticmethod
+    def _focus_image(point: int, I_out: np.ndarray) -> dict | None:
+        """last_focus_image of the M camera values, row by row in a square; None if M is no square number."""
+        side = math.isqrt(len(I_out))
+        if side * side != len(I_out):
+            return None
+        return {"point": point, "values": I_out.reshape(side, side), "row": point // side, "col": point % side, "divisor": 1}
+
     def focus(self, point: int) -> float:
         """Focus on camera point `point` with the stored map; returns the enhancement eta. Takes focus_s of lab time."""
         # A focus spot would saturate the fixed exposure; use auto scale for this photo, as in main.py.
         t_start = self.clock
         full_scale, self.fake.full_scale = self.fake.full_scale, None
-        self.last_eta = metrics.focus_test(self.fake, self.X_est, targets=[point])["eta_mean"]
+        result = metrics.focus_test(self.fake, self.X_est, targets=[point])
+        self.last_eta, self.last_focus_image = result["eta_mean"], self._focus_image(point, result["I_out"])
         self.fake.full_scale = full_scale
         self._advance(self.s["focus_s"])
         self._log(f"focus {point} eta {self.last_eta:.1f}")
@@ -307,13 +376,17 @@ class SimLab(Lab):
         return self.last_eta
 
     def get_status(self) -> dict:
-        """Time, Kalman temperature, target, control, duty, map age (s), last check_map value and last eta."""
+        """Time, Kalman temperature, target, control, mode, manual, gains, duty, map age (s), last check_map value, last eta."""
+        manual, pid = self.box.manual_steps > 0, self.box.pid
         status = {
             "time_s": self.clock,
             "kalman": float(self.box.x),
             "target": float(self.box.target),
             "control": self.box.control,
-            "duty": int(self.box.duty),
+            "mode": self._mode(),
+            "manual": manual,
+            "kp": float(pid.Kp), "ki": float(pid.Ki), "kd": float(pid.Kd),
+            "duty": int(self.box.manual_duty if manual else self.box.duty),
             "map_age_s": None if self.map_time is None else self.clock - self.map_time,
             "last_check": self.last_check,
             "last_eta": self.last_eta,
@@ -376,6 +449,55 @@ if __name__ == "__main__":
         print(f"set_pid out of range: {error}")
     api.set_pid(*gains)
     print("get_status:", api.get_status())
+
+    # The box's own control: "pid" works on the raw reading, "pid_kalman" on the filtered one; every write is read back.
+    class Watched:
+        """The PID with its last input kept."""
+        def __init__(self, pid):
+            self.pid, self.e = pid, None
+
+        def __getattr__(self, name):
+            return getattr(self.pid, name)
+
+        def update(self, e):
+            self.e = e
+            return self.pid.update(e)
+    own, box = SimLab(seed=1), None
+    box = own.box
+    box.pid = Watched(box.pid)
+    for mode, source in [("pid", "z"), ("pid_kalman", "x")]:
+        assert own.set_mode(mode) == {"confirmed": True, "read": {"mode": mode}}
+        own.wait(1)
+        assert box.pid.e == getattr(box, source) - box.target and box.z != box.x, mode
+    box.pid = box.pid.pid
+    assert own.set_target(19.5)["confirmed"] and own.set_pid(300.0, 4.0, 40.0)["read"] == {"kp": 300.0, "ki": 4.0, "kd": 40.0}
+    # Off also ends manual cooler power. set_control(True) undoes its own off, never a chosen "off".
+    for off in (lambda: own.set_control(False), lambda: own.set_mode("off")):
+        own.set_duty(500, 30)
+        assert own.get_status()["manual"] and own.get_status()["duty"] == 500
+        assert off() == {"confirmed": True, "read": {"mode": "off", "manual": False}}
+        own.wait(1)
+        assert own.get_status()["duty"] == 0 and own.get_status()["target"] == 19.5
+        if not own._chosen_off:
+            assert own.set_control(True)["confirmed"] and own.get_status()["mode"] == "pid_kalman"
+    try:
+        own.set_control(True)
+        raise AssertionError("a chosen off must stay")
+    except ControlOffError as error:
+        print(f"set_control(True) after set_mode('off'): {error}")
+    assert own.get_status()["mode"] == "off" and own.set_mode("pid")["confirmed"] and own.set_control(True)["confirmed"]
+    assert own.get_status()["mode"] == "pid"
+    try:
+        own.set_mode("fast")
+        raise AssertionError("an unknown mode must raise")
+    except ValueError as error:
+        print(error)
+    own.read_status = lambda: {"mode": "pid", "reading_error": None}
+    assert own.confirm({"mode": "off"}) == {"confirmed": False, "read": {"mode": "pid"}}, "a value that did not change"
+    own.read_status = lambda: {"mode": "off", "reading_error": "no answer"}
+    assert own.confirm({"mode": "off"}) == {"confirmed": False, "read": None}, "an old value proves nothing"
+    assert _same("target", 19.99, 19.994) and not _same("target", 20.0, 19.98) and not _same("ki", 0.004, 0.001)
+
     print("last 10 log lines:")
     for line in api.get_log()[-10:]:
         print(f"  {line}")

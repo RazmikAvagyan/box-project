@@ -5,7 +5,7 @@ a lab (any lab of the lab_api.Lab interface: the simulated lab or the real one).
 Per role (the actor's name, or the role given):
   map_agent          wait, read, measure_map, check_map, focus
   temperature_agent  wait, read, set_control(on=True)
-  operator           everything (the only role that may set the target, and so the only one that may set_pid / set_duty)
+  operator           everything (the only role that may set the target, and so the only one that may set_mode / set_pid / set_duty)
 Read (get_temperature, get_status, truth, get_log) and note are allowed for everyone. Hard limits for everyone:
 a target only within LAB_LIMITS target_min_C .. target_max_C, PID gains only within LAB_LIMITS pid_limits, a manual
 cooler duty only within duty_limits (0 .. max_duty, or -1 = cancel) for timeout_limits seconds and only while the box is
@@ -24,12 +24,18 @@ from __future__ import annotations
 
 from config import LAB_LIMITS
 
-LAB_ACTIONS = ("wait", "set_target", "set_control", "set_pid", "set_duty", "measure_map", "check_map", "focus")
+LAB_ACTIONS = ("wait", "set_target", "set_control", "set_mode", "set_pid", "set_duty", "measure_map", "check_map", "focus")
+CONTROL_OFF = 'the control stays off: a person chose mode "off", so only set_mode can switch it on again'
+MODES = ("off", "pid", "pid_kalman")      # the box's own control: off, PID on the raw or on the filtered temperature
 PERMISSIONS = {
     "map_agent": ("wait", "measure_map", "check_map", "focus"),
     "temperature_agent": ("wait", "set_control"),         # set_control(on=True) only, see set_control
     "operator": LAB_ACTIONS,
 }
+
+
+class ControlOffError(PermissionError):
+    """set_control(True) after a person chose "off": an answer, not a hardware error."""
 
 
 def target_vs_room(T: float, room: float | None) -> str | None:
@@ -140,6 +146,10 @@ class SafeLab:
         """{"optics_fake", "box_read_only"} (Lab.info)."""
         return self._lab.info()
 
+    def focus_image(self) -> dict | None:
+        """The camera picture of the last focus (Lab.last_focus_image), only for looking; nothing is measured."""
+        return self._lab.last_focus_image
+
     def truth(self) -> dict | None:
         """{"T_true": ...} on the simulated lab (for plots only), None on the real lab."""
         return self._lab.truth()
@@ -153,7 +163,11 @@ class SafeLab:
         self._allow("wait", {"seconds": seconds})
         return self._as_actor(lambda: self._lab.wait(seconds))
 
-    def set_target(self, T: float) -> None:
+    def confirm(self, wanted: dict) -> dict:
+        """Read the box again after a write (Lab.confirm)."""
+        return self._as_actor(lambda: self._lab.confirm(wanted))
+
+    def set_target(self, T: float) -> dict:
         """New box target in C, within the hard limits; warns if it is too close to the room (allowed anyway)."""
         args = {"T": T}
         self._allow("set_target", args)
@@ -167,15 +181,25 @@ class SafeLab:
             self.note(f"set_target: {target_vs_room(T, room)}", level="warning")
         return self._write("set_target", args, lambda: self._lab.set_target(T))
 
-    def set_control(self, on: bool) -> None:
-        """Switch the PID on or off (the Temperature agent may only switch it on)."""
+    def set_control(self, on: bool) -> dict:
+        """Switch the box's own control on or off (the Temperature agent may only switch it on). ControlOffError, without a
+        note, if a person chose "off" (set_mode): not a hardware error, the caller writes it once."""
         args = {"on": on}
         self._allow("set_control", args)
         if self.role == "temperature_agent" and on is not True:
             self._refuse("set_control", args, "the temperature_agent role may only switch the control on")
         return self._write("set_control", args, lambda: self._lab.set_control(on))
 
-    def set_pid(self, kp: float, ki: float, kd: float) -> None:
+    def set_mode(self, mode: str) -> dict:
+        """The box's own control: one of MODES; only for a role that may set the target."""
+        args = {"mode": mode}
+        if "set_target" not in PERMISSIONS[self.role]:
+            self._refuse("set_mode", args, f"the {self.role} role may not set the target, so not the mode either")
+        if mode not in MODES:
+            self._refuse("set_mode", args, f"unknown mode, expected one of {MODES}")
+        return self._write("set_mode", args, lambda: self._lab.set_mode(mode))
+
+    def set_pid(self, kp: float, ki: float, kd: float) -> dict:
         """New PID gains of the box, within the hard limits; only for a role that may set the target."""
         args = {"kp": kp, "ki": ki, "kd": kd}
         if "set_target" not in PERMISSIONS[self.role]:
@@ -260,7 +284,7 @@ if __name__ == "__main__":
             return False
 
     calls = {"wait": (10,), "measure_map": (), "check_map": (), "focus": (27,), "set_target": (20.0,),
-             "set_control": (True,), "set_pid": (200.0, 4.0, 40.0), "set_duty": (300, 10)}
+             "set_control": (True,), "set_mode": ("pid",), "set_pid": (200.0, 4.0, 40.0), "set_duty": (300, 10)}
     expected = {"map_agent": {"wait", "measure_map", "check_map", "focus"},
                 "temperature_agent": {"wait", "set_control"},
                 "operator": set(calls)}
@@ -273,8 +297,8 @@ if __name__ == "__main__":
         assert ran == allowed, (role, ran)
         assert all(actor == role for actor, _, _ in lab.calls), "every call runs as the SafeLab's actor"
         assert len([n for n in lab.notes if n[1] == "warning" and "permission: refused" in n[2]]) == len(refused)
-        assert ("set_pid" in ran) == ("set_target" in ran) == ("set_duty" in ran), \
-            "set_pid / set_duty only for a role that may set the target"
+        assert ("set_pid" in ran) == ("set_target" in ran) == ("set_duty" in ran) == ("set_mode" in ran), \
+            "set_mode / set_pid / set_duty only for a role that may set the target"
         assert lab.actor == "operator", "the lab's own actor is put back after each call"
         assert safe.get_temperature()["kalman"] == 20.0 and safe.truth() is None
 
@@ -282,6 +306,7 @@ if __name__ == "__main__":
     lab = StandInLab()
     assert tried(SafeLab(lab, "temperature_agent"), "set_control", True)
     assert not tried(SafeLab(lab, "temperature_agent"), "set_control", False)
+    assert not tried(SafeLab(lab, "operator"), "set_mode", "fast") and "unknown mode" in lab.notes[-1][2]
 
     # Hard limits for everyone: the target range and the focus point inside the camera.
     lab = StandInLab()

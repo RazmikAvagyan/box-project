@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import re
 
+from agents.core.safe_lab import MODES
 from config import DRIFT_TEST, HARDWARE, LAB_LIMITS, MCP
 from mcp_server.server import CONTROLLERS
 
@@ -21,9 +22,17 @@ FAKE = " (fake optics)"
 OPTICS_TOOLS = ("measure_map", "check_map", "focus")
 SIM_NOTE = "Computed by the simulation. No sensor is read. Simulated time moves only when an action runs."
 DOING = {"wait": "waiting", "set_target": "setting the target", "set_control": "switching the control",
-         "measure_map": "measuring a map", "check_map": "checking the map", "focus": "focusing",
+         "set_mode": "setting the control mode", "set_pid": "setting the PID values", "measure_map": "measuring a map", "check_map": "checking the map", "focus": "focusing",
          "set_duty": "setting the cooler power", "start_hold": "starting a hold"}
 
+
+# The box's own control in words; a hold is another controller, on the PC.
+MODE_NAMES = {"off": "off", "pid": "PID (raw temperature)", "pid_kalman": "PID + Kalman (filtered temperature)"}
+SHORT_MODES = {"off": "off", "pid": "PID", "pid_kalman": "PID + Kalman"}
+GAINS = ("kp", "ki", "kd")
+KEPT = "The box keeps this, also after a restart."
+OFF_NOW = "The box's own control is off, so"
+PID_UNKNOWN = "Not done: the box's present PID values can't be read, so nothing was proposed."
 
 # What a failed AI call means for the user, per kind of server.ai_problem; "busy" and "other" have no reason of their own.
 AI_PROBLEMS = {"timeout": "You can't use {name} right now: {company} didn't answer in time.",
@@ -42,6 +51,22 @@ CANCELLED = "Cancelled, because the lab was switched. Nothing was run."
 MODEL_BUSY = "The model cannot be changed while an answer is being made."
 USE_BUTTONS = "Please use the Approve or Reject button on the card."
 NONE_WAITING = "No proposal is waiting for approval. Please write what you would like to do."
+
+# Saved chats.
+EXPIRED = "Expired, nothing was run. Please ask again in the chat."
+LEFT = "Expired, because another chat was opened. Nothing was run."
+RESULT_UNKNOWN = "The program stopped, the result is not known."
+HOLD_UNKNOWN = "The program stopped before the end of this hold was seen."
+LASER_UNKNOWN = "The program stopped while the command was being sent. The laser may be on: check it yourself."
+NOT_SAVED = "Chats are not being saved: the file can't be used."
+CHAT_BUSY = "Please wait for the answer first."
+CHAT_GONE = "This chat can't be read or was deleted."
+OTHER_CHAT = "Another chat is open now, so the message was not sent."
+DELETE_CHAT = ("Delete this chat? The saved chat is removed for good. The safety log of actions (map, focus, box, laser) is a "
+               "separate file and is not deleted.")
+CHAT_RUNS = "This chat can't be deleted now: an action or a hold that was started in it still runs."
+OLD_LINES = ("Lines marked (old) were written before this chat was opened again. Their temperatures, results and states are old: "
+             "for the present state call get_status again.")
 
 NOTHING_PROPOSED = "Nothing was proposed. Please write the action again, for example: Measure a map."
 WRONG_CLAIM = "The AI spoke of a proposal that does not exist, so I used the simple commands."
@@ -77,17 +102,22 @@ def asks_switch(message: str) -> bool:
                 and not re.search(r"\b(?:measure|focus|hold|map|temperature|target|cooler)\b", text))
 
 
+def other_lab(lab: str) -> str:
+    """The open chat belongs to lab, which is not the active one."""
+    return f"This chat is from the {'Real' if lab == 'real' else 'Simulated'} lab. Start a new chat to go on."
+
+
 def not_switched(lab: str, reasons: list[str]) -> str:
     """The lab was not switched to lab, and why."""
     return f"Can't use the {'real' if lab == 'real' else 'simulated'} lab: {'; '.join(reasons)}."
 
 
-def switched(lab: str, cancelled: int) -> str:
-    """The lab was switched; cancelled: how many waiting proposals that ended."""
-    text = ("Switched to the REAL lab. Approved actions now move real devices. The laser is switched by hand." if lab == "real" else
+def switched(lab: str, cancelled: int, laser: str = "") -> str:
+    """The lab was switched; cancelled: how many waiting proposals that ended; laser: a reminder."""
+    text = ("Switched to the REAL lab. Approved actions now move real devices. The laser's state is not known: check it yourself." if lab == "real" else
             "Switched to the simulated lab. The SLM and camera are released; the real box keeps its last target.")
     ended = f" {cancelled} waiting proposal{'s were' if cancelled > 1 else ' was'} cancelled." if cancelled else ""
-    return text + ended + " It starts without a map."
+    return text + ended + " It starts without a map." + (f" {laser}" if laser else "")
 
 
 def lost_text(lab: str, status: dict, optics: str | None) -> str:
@@ -179,6 +209,7 @@ def clean(value):
 
 # Decimals of the values that the model and the page get; names ending in _s are times, in whole seconds.
 DECIMALS = {**dict.fromkeys(("kalman", "raw", "target", "room", "room_internal", "room_probe", "T", "last_raw", "last_filtered"), 2),
+            **dict.fromkeys(("kp", "ki", "kd"), 6),
             **dict.fromkeys(("check", "last_check", "check_map"), 3), **dict.fromkeys(("eta", "last_eta", "mean_eta"), 1)}
 NUMBER = r"-?\d+\.\d+(?:e[+-]?\d+)?(?!\w|\.\d)"
 NAMED = re.compile(rf"""\b({'|'.join(DECIMALS)}|[a-z_]+_s)(["']?[:= ]+)({NUMBER})""")
@@ -262,6 +293,12 @@ def outside(tool: str, args: dict, lab: str) -> str | None:
         check(t, low, high, is_number(t) and f"{length(t, low, high)} is outside the allowed hold time, {duration(low)} to {duration(high)}")
         if a("controller") is not None and a("controller") not in CONTROLLERS:
             bad.append("this kind of hold control does not exist")
+    if tool == "set_mode" and a("mode") not in MODES:
+        bad.append(f"{a('mode')} is not a control mode. Use off, pid or pid_kalman")
+    if tool == "set_pid" and any(is_number(a(k)) for k in GAINS):
+        for k in GAINS:
+            low, high = limits["pid_limits"][k]
+            check(a(k), low, high, f"{k.capitalize()} {num(a(k))} is outside the allowed range, {low:g} to {high:g}")
     if tool == "wait":
         t, high = a("seconds"), MCP["max_wait_s"]
         if is_number(t) and not 0 < t <= high:
@@ -279,13 +316,38 @@ def outside(tool: str, args: dict, lab: str) -> str | None:
     return "; ".join(bad) or None
 
 
-def plan(tool: str, args: dict, fake: bool = False) -> str:
-    """What a proposal will do."""
+def gains_text(new: dict, before: dict | None = None) -> str:
+    """The PID values, with the old one where it changes: "Kp 200 -> 300, Ki 4, Kd 40"."""
+    old = before or new
+    return ", ".join(f"{k.capitalize()} " + (f"{num(old.get(k))} -> " if old.get(k) != new.get(k) else "") + num(new.get(k)) for k in GAINS)
+
+
+def card_note(tool: str, args: dict, mode: str | None) -> str:
+    """The small text on a proposal's card: what the box keeps, which control it is, what a switched off control (mode)
+    means for it."""
+    notes = []
+    if tool in ("set_mode", "set_pid"):
+        notes.append("This is the box's own control. A hold is another controller, on the PC, with its own PID values.")
+    if tool in ("set_target", "set_mode", "set_pid"):
+        notes.append(KEPT)
+    if tool == "set_mode" and args.get("mode") == "off":
+        notes.append("It also ends manual cooler power. The box does not cool until a mode is chosen again.")
+    if mode == "off" and tool in ("set_target", "set_pid"):
+        notes.append(f"{OFF_NOW} the box does not cool now.")
+    if mode == "off" and tool in ("start_hold", "set_duty"):
+        notes.append(f"{OFF_NOW} nothing cools the box after this ends.")
+    return " ".join(notes)
+
+
+def plan(tool: str, args: dict, fake: bool = False, before: dict | None = None) -> str:
+    """What a proposal will do. before: the PID values of the box now (set_pid)."""
     a = args.get
     text = {
         "wait": lambda: f"Let {duration(a('seconds'))} of lab time pass",
         "set_target": lambda: f"Set the box target to {num(a('T'), unit=' °C')}",
         "set_control": lambda: f"Switch the box temperature control {'on' if a('on') is True else 'off' if a('on') is False else a('on')}",
+        "set_mode": lambda: f"Set the box's own control to {MODE_NAMES.get(str(a('mode')), a('mode'))}",
+        "set_pid": lambda: f"Change the box's own PID values: {gains_text(args, before)}",
         "measure_map": lambda: "Measure a new map of the sample",
         "check_map": lambda: "Check how well the stored map still fits the sample",
         "focus": lambda: f"Focus the light on camera point {num(a('point'))}",
@@ -350,7 +412,8 @@ def hold_result(r: dict, lab: str, warning: str = "") -> str:
     sim, done = " (simulated time)" if lab == "sim" else "", r.get("stopped_by") == "completed"
     text = (f"Hold finished: {num(r.get('target'), unit=' °C')} for {duration(r.get('duration_s'))}{sim}." if done else
             f"Hold: {hold_end(r)}{sim}.")
-    return text + f" Final temperature {num(r.get('last_filtered'), 2, ' °C', 'not measured')}." + warning_text(warning)
+    return text + f" Final temperature {num(r.get('last_filtered'), 2, ' °C', 'not measured')}." + (
+        f" {after_text('off')}" if r.get("box_mode") == "off" else "") + warning_text(warning)
 
 
 def warning_text(warning) -> str:
@@ -375,6 +438,12 @@ REASONS = [
     ("a hold is running", "a hold is running. Stop the hold first"),
     ("devices are in use by", "another program is using the real devices"),
     ("read-only", "the box is read-only, so nothing can be changed"),
+    ("a person chose mode", "the box's own control was switched off by a person. Choose a mode to switch it on"),
+    ("no control mode", "this box does not report a control mode (old firmware)"),
+    ("values changed", "the PID values in the box changed after the card was made, so nothing was sent. Please ask again"),
+    ("HTTP Error 403", "the box refused the command. Is BOX_KEY in .env the same key as on the Mac?"),
+    ("not confirmed", "the command was sent once, but the new value could not be confirmed at the box. Look at the status before you "
+                      "try again"),
     ("stop_hold came after", "the hold was stopped before it started"),
     ("chatbot is stopping", "the chatbot is closing"),
     ("refused by the human", "it was not approved"),
@@ -403,38 +472,64 @@ def failed_text(tool: str, args: dict, result, lab: str) -> str:
     elif why is None and tool in ("focus", "check_map") and "NoneType" in raw:       # the simulated lab without a map
         why = "there is no map yet. Measure a map first"
     why = why or next((text for part, text in REASONS if part in raw), "it did not work. The reason is in the Details")
+    if why.startswith("the command was sent"):
+        return f"Not confirmed: {why}."
     return f"{'No sensor data' if tool in ('get_status', 'get_temperature') else 'Not done'}: {why}."
 
 
-def sentence(tool: str, args: dict, ok: bool, r, lab: str, fake: bool = False) -> str:
-    """One tool result (clean()ed) in plain words. lab: "sim" / "real"."""
+def shown_text(r) -> str:
+    """The values that the box shows after a write (box_shows of a tool result)."""
+    names = {"target": lambda v: f"target {num(v, 2, ' °C')}", "mode": lambda v: f"control {MODE_NAMES.get(str(v), v)}",
+             "manual": lambda v: f"manual cooler power {'on' if v else 'off'}", "duty": lambda v: f"cooler power {num(v)}"}
+    return ", ".join(names.get(k, lambda v, k=k: f"{k.capitalize()} {num(v)}")(v) for k, v in r.items())
+
+
+def after_text(mode: str | None) -> str:
+    """What cools the box after a hold or manual cooler power; mode: the box's own control."""
+    return f"{OFF_NOW} nothing cools the box now." if mode == "off" else "the box's own control is back."
+
+
+def sentence(tool: str, args: dict, ok: bool, r, lab: str, fake: bool = False, mode: str | None = None) -> str:
+    """One tool result (clean()ed) in plain words. lab: "sim" / "real"; mode: the box's own control now. A write that the box
+    does not show is said to be not confirmed."""
     if not ok:
         return failed_text(tool, args, r, lab)
     if not isinstance(r, dict):
         return f"Done: {tool.replace('_', ' ')}."
+    if r.get("confirmed") is False:
+        shows = r.get("box_shows")
+        return ("Not confirmed: the command was sent once, but "
+                + (f"the box shows {shown_text(shows)}." if isinstance(shows, dict) else "the box did not answer the check.")
+                + " It is not sent again by itself.")
+    read_back = " Read back from the box: it is there." if r.get("confirmed") and lab == "real" else ""
     mark, sim, get = FAKE if fake else "", " (simulated)" if lab == "sim" else "", r.get
     warning = warning_text(get("warning"))
     count = lambda key, what: f"{len(get(key) or [])} {what}, see the details."
     texts = {
         "get_temperature": lambda: f"{reading_text(r)}{sim}, target {num(get('target'), 2, ' °C')}, {room_text(r)}.",
         "get_status": lambda: f"{reading_text(r)}{sim}, target {num(get('target'), 2, ' °C')}, cooler duty "
-                              f"{num(get('duty'), 0)} of 1023. {map_text(r, fake)}.",
+                              f"{num(get('duty'), 0)} of 1023"
+                              + (f", own control {MODE_NAMES[get('mode')]}" if get("mode") in MODES else "")
+                              + (f", {gains_text(r)}" if all(is_number(get(k)) for k in GAINS) else "") + f". {map_text(r, fake)}.",
         "get_log": lambda: count("lines", "lines of the lab log"),
         "wait": lambda: f"Waited {duration(args.get('seconds'))}.",
-        "set_target": lambda: f"Box target set to {num(get('target'), unit=' °C')}.{warning}",
+        "set_target": lambda: f"Box target set to {num(get('target'), unit=' °C')}.{read_back}{warning}",
+        "set_mode": lambda: f"The box's own control is set to {MODE_NAMES.get(str(get('mode')), get('mode'))}.{read_back}",
+        "set_pid": lambda: f"PID values of the box: {gains_text(r, get('before') if isinstance(get('before'), dict) else None)}.{read_back}",
         "set_control": lambda: f"Box temperature control switched {'on' if get('control') else 'off'}.",
         "measure_map": lambda: f"Map measured{mark}: {num(get('n_iter'))} iterations, {duration(get('lab_time_s'))} lab time.",
         "check_map": lambda: f"Map checked{mark}: correlation {num(get('check'), 3)} (1 is a perfect map).",
         "focus": lambda: f"Focused on point {num(args.get('point'))}{mark}: {num(get('eta'), 1)} times brighter than the background.",
-        "set_duty": lambda: ("Manual cooler power ended, the box's own control is back." if args.get("duty") == -1 else
-                             f"Cooler power set to {num(args.get('duty'))} of 1023 for {duration(args.get('timeout_s', 10))}."),
+        "set_duty": lambda: (f"Manual cooler power ended{'. ' if mode == 'off' else ', '}{after_text(mode)}" if args.get("duty") == -1 else
+                             f"Cooler power set to {num(args.get('duty'))} of 1023 for {duration(args.get('timeout_s', 10))}.") + read_back,
         "start_hold": lambda: f"Hold started: {num(get('target'), unit=' °C')} for {duration(get('duration_s'))}.{warning}",
         "hold_status": lambda: hold_text(r) + ".",
         "stop_hold": lambda: ("The hold has already finished." if get("already_finished") else
                               "No hold was running." if not get("stopped") else
-                              "Hold stopped, the box's own control is back." if get("cancelled") else
-                              "Stop sent, but the end of manual cooler power is not confirmed. The box's own control takes "
-                              "over after its timeout."),
+                              f"Hold stopped{'. ' if mode == 'off' else ', '}{after_text(mode)}" if get("cancelled") else
+                              "Stop sent, but the end of manual cooler power is not confirmed. "
+                              + (f"{OFF_NOW} nothing cools the box after its timeout." if mode == "off" else
+                                 "The box's own control takes over after its timeout.")),
         "list_runs": lambda: count("runs", "runs in the lab database"),
         "run_summary": lambda: f"Run {get('run')}: {num(get('new_maps'))} new maps, {num(get('map_checks'))} map checks, mean focus "
                                f"{num(get('mean_eta'), 1)} times the background, {duration(get('end_s'))} long.",
@@ -449,6 +544,13 @@ def banner(lab: str, fake: bool) -> str:
     return "SIMULATED LAB" if lab == "sim" else "REAL BOX, FAKE SLM AND CAMERA" if fake else "REAL LAB"
 
 
+def picture_note(eta, lab: str, fake: bool, divisor: int) -> str:
+    """The lines under the camera picture of a focus."""
+    kind = "simulated, " if lab == "sim" else "fake optics, " if fake else ""
+    shorter = f", exposure {divisor} times shorter than normal" if divisor > 1 else ""
+    return f"{num(eta, 1)} times the background\nCamera picture ({kind}brightness scaled for display{shorter})"
+
+
 def panel(lab: str, status: dict, age_s: float | None, cached: bool, info: dict, mode: str) -> list[dict]:
     """The side panel's groups [{"title", "rows": [{"label", "value", "warn"}]}] (the hold and the AI model have their own elements).
     status: Lab.read_status (or {"error"}), age_s: its age; cached: an action runs, so it is not the newest."""
@@ -457,7 +559,7 @@ def panel(lab: str, status: dict, age_s: float | None, cached: bool, info: dict,
     get, age_s = status.get, age_s or 0.0
     old, read_age = get("reading_error") is not None, get("reading_age_s")
     ago = f" ({duration((read_age or 0.0) + age_s)} ago)" if old or cached else ""
-    mark, optics = " (simulated)" if sim else "", FAKE if fake else ""
+    optics = FAKE if fake else ""                # "Simulated" is said once, at the top of the panel
 
     def box(value, digits, unit):
         """One box value: with its age unless it is live, "no sensor data" without a number."""
@@ -468,14 +570,15 @@ def panel(lab: str, status: dict, age_s: float | None, cached: bool, info: dict,
         T = get("kalman")
         temperature = ("no answer from the box, " + (f"last reading {T:.2f} °C, {duration(read_age + age_s)} ago" if is_number(T)
                                                     else "no sensor data"), True)
-    control = {True: "on", False: "off"}.get(get("control"), "not reported by the box")
+    known_mode, gains = get("mode") in MODES, all(is_number(get(k)) for k in GAINS)
+    control = SHORT_MODES[get("mode")] if known_mode else {True: "on", False: "off"}.get(get("control"), "no mode in the box's status")
     if get("manual"):
         control += ", manual cooler power"
     known = get("control") is not None or get("manual") is not None
     map_age = get("map_age_s")
     measured = lambda value, text: row(*text) if is_number(value) else row(text[0], "not measured yet")
     system = [row("Lab", "simulated" if sim else "real box" if fake else "real"),
-              row(f"Lab time{mark}", duration(get("time_s")) if is_number(get("time_s")) else "unknown")]
+              row("Lab time", duration(get("time_s")) if is_number(get("time_s")) else "unknown")]
     if not sim:
         system += [row("Box writes", "read-only", True) if info["box_read_only"] else row("Box writes", "allowed"),
                    row("SLM and camera", "fake", True) if fake else row("SLM and camera", "real")]
@@ -484,10 +587,12 @@ def panel(lab: str, status: dict, age_s: float | None, cached: bool, info: dict,
     if problem:
         system.append(row("Box error", str(problem), True))
     return [
-        {"title": "Temperature", "rows": [row(f"Box temperature{mark}", *temperature),
-                                          row(f"Target{mark}", *box(get("target"), 2, " °C")),
-                                          row(f"Cooler duty{mark}", *box(get("duty"), 0, " of 1023")),
-                                          row(f"Control{mark}", control + (ago if known else ""), old and known)]},
+        {"title": "Temperature", "rows": [row("Box temperature", *temperature),
+                                          row("Target", *box(get("target"), 2, " °C")),
+                                          row("Cooler duty", *box(get("duty"), 0, " of 1023")),
+                                          row("Box's own control", control + (ago if known else ""), old and known or get("mode") == "off"),
+                                          row("Kp, Ki, Kd", ", ".join(num(get(k)) for k in GAINS) + ago if gains else
+                                              "not in the box's status", old and gains)]},
         {"title": "Map and focus", "rows": [
             measured(map_age, (f"Map age{optics}", duration(map_age if sim or map_age is None else map_age + age_s))),
             measured(get("last_check"), (f"Last map check{optics}", num(get("last_check"), 3))),
@@ -511,6 +616,31 @@ if __name__ == "__main__":
                              "last_check": None, "share_within_0.03_C": 0.988, "slope": 0.000123,
                              "lines": ["t=41s get_temperature kalman 20.01 raw 20.0", 'result {"kalman": 20.01, "time_s": 41}',
                                        "drift 0.123 C from 127.0.0.1"]}
+    # The box's own control: cards with old and new values, results with the check, what "off" means.
+    before = {"kp": 200.0, "ki": 4.0, "kd": 40.0}
+    assert plan("set_pid", {**before, "kp": 300.0}, before=before) == "Change the box's own PID values: Kp 200 -> 300, Ki 4, Kd 40"
+    for tool, args, r, text in [
+            ("set_target", {}, {"target": 19.5, "confirmed": True}, "Box target set to 19.5 °C. Read back from the box: it is there."),
+            ("set_mode", {}, {"mode": "off", "confirmed": True},
+             "The box's own control is set to off. Read back from the box: it is there."),
+            ("set_target", {}, {"target": 19.5, "confirmed": False, "box_shows": {"target": 20.0}},
+             "Not confirmed: the command was sent once, but the box shows target 20.00 °C. It is not sent again by itself."),
+            ("set_mode", {}, {"mode": "off", "confirmed": False, "box_shows": {"mode": "pid", "manual": True}},
+             "Not confirmed: the command was sent once, but the box shows control PID (raw temperature), manual cooler power on. It is "
+             "not sent again by itself."),
+            ("set_pid", {}, {**before, "kp": 300.0, "before": before, "confirmed": False, "box_shows": None},
+             "Not confirmed: the command was sent once, but the box did not answer the check. It is not sent again by itself."),
+            ("set_duty", {"duty": -1}, {}, "Manual cooler power ended. The box's own control is off, so nothing cools the box now.")]:
+        said = sentence(tool, args, True, r, "real", mode="off")
+        assert said == text, (said, text)
+    assert "after a restart" in card_note("set_mode", {"mode": "off"}, "pid") and card_note("set_duty", {}, "pid") == ""
+    assert "nothing cools" in card_note("start_hold", {}, "off")
+    for tool, args, why in [("set_mode", {"mode": "fast"}, "fast is not a control mode"), ("set_pid", {**before, "ki": 11}, "Ki 11 is outside"),
+                            ("set_pid", {"kp": -1}, "Kp -1 is outside")]:
+        assert why in outside(tool, args, "real")
+    assert outside("set_pid", before, "real") is None and outside("set_mode", {"mode": "pid"}, "sim") is None
+    assert picture_note(45.58, "sim", False, 1) == "45.6 times the background\nCamera picture (simulated, brightness scaled for display)"
+    assert "fake optics" in picture_note(45.58, "real", True, 1) and "8 times shorter" in picture_note(45.58, "real", False, 8)
     result = {"n_iter": 14, "lab_time_s": 65.0, "compute_time_s": 0.1}
     print(sentence("measure_map", {}, True, result, "sim"))
     assert sentence("measure_map", {}, True, result, "sim") == "Map measured: 14 iterations, 1 min 5 s lab time."

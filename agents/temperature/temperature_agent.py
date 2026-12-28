@@ -25,7 +25,7 @@ import numpy as np
 from langgraph.graph import END, START, StateGraph
 
 from agents.core.human import Human, compile_graph, invoke
-from agents.core.safe_lab import SafeLab, target_vs_room
+from agents.core.safe_lab import CONTROL_OFF, ControlOffError, SafeLab, target_vs_room
 from agents.core.state import LabState, TOPICS
 from config import AGENT_LOOP, TARGET_C, THERMOSTAT, WATCHDOG
 
@@ -56,6 +56,7 @@ class TemperatureAgent:
         self.room_detail = ""
         self.unstable = self.cooler = False         # a "box unstable" / "cooler problem" event is open
         self.last_target = None
+        self.stays_off = False                     # a person chose "off": no more tries until the cooler works again
         self.control_on_t = -np.inf                 # last set_control(on=True), retried at most once per off_target_s
         self.sent = []                              # every message of the run, oldest first
         self.refusals = 0
@@ -101,7 +102,9 @@ class TemperatureAgent:
         calm = self._window(rows, now, AGENT_LOOP["stable_s"])
         if (self.unstable or self.cooler) and calm and all(abs(r["kalman"] - r["target"]) < band for r in calm):
             problems.append("box stable again")
-        if off and now - self.control_on_t >= WATCHDOG["off_target_s"] and \
+        if self.stays_off and any(r["duty"] > 0 for r in off):
+            self.stays_off = False
+        if off and not self.stays_off and now - self.control_on_t >= WATCHDOG["off_target_s"] and \
                 all(r["duty"] == 0 and r["kalman"] > r["target"] + band for r in off):
             problems.append("control seems off")
         if self.last_target is None:
@@ -144,9 +147,13 @@ class TemperatureAgent:
                 if topic == "target changed":
                     self.last_target = state["obs"]["rows"][-1]["target"]
             elif name == "set_control":
-                self.api.set_control(on=True)
                 self.control_on_t = self.api.clock
-                self._note("act: control switched back on")
+                try:
+                    self.api.set_control(on=True)
+                    self._note("act: control switched back on")
+                except ControlOffError as error:
+                    self.stays_off = True
+                    self._note(f"act: control not switched on, {error}")
             else:
                 self.api.wait(**args)
         self.sent += sent
@@ -262,6 +269,19 @@ if __name__ == "__main__":
     print(f"{'PID off (duty 0, box warms)':30} messages {topics}, set_control calls {api.control_calls}")
     assert api.control_calls and all(on is True for on in api.control_calls)
     assert [topic for _, topic in topics] == ["box unstable"]
+
+    # A person chose "off": one try, one note, no error; a new try only after the cooler has worked again.
+    def refuse(self, on):
+        self.control_calls.append(on)
+        raise ControlOffError(CONTROL_OFF)
+    plain, StandIn.set_control = StandIn.set_control, refuse
+    warm = {"kalman": lambda t: target + (0.6 if t > 600 else 0.0)}
+    for duty, tries in [(lambda t: 0 if t > 600 else 500, 1), (lambda t: 0 if t > 600 and not 1500 < t < 1600 else 500, 2)]:
+        topics, api = play({**warm, "duty": duty}, seconds=3000)
+        noted = api.state.query("SELECT text FROM notes WHERE text LIKE '%control not switched on%'")
+        print(f"{'off chosen by a person':30} tries {len(api.control_calls)}, notes {len(noted)}: {noted[0]['text']}")
+        assert len(api.control_calls) == len(noted) == tries
+    StandIn.set_control = plain
 
     # The safety check refuses set_control(on=False) and set_target even if a plan asks for them.
     state, run_id = make_run(swing, seconds=300)

@@ -10,11 +10,16 @@ Lab: always starts with "sim" (agents.core.lab_api.warm_lab; human mode CHATBOT 
 changes it to "real" (real_lab.lab.RealLab; always "suggest"), after a read-only check (chatbot/labs.py) and a question;
 no chat message and no AI can. A switch makes a completely new lab session (lab, MCP server, worker thread, status), so
 no map, focus or temperature moves between the labs; waiting proposals are cancelled, and a proposal runs only in the
-session it was made in. No switch while an answer is made or an action or a hold runs. The chatbot has no laser control.
+session it was made in. No switch while an answer is made or an action or a hold runs. 
+Laser (real lab only, chatbot/laser.py): switched by the person on the page, never by the AI, which has no laser tool and does not
+see these messages. "Turn on the laser" makes a card with a tick box; the Laser off button and "laser off" work at once.
 A lost device is said on the page; the real lab never falls back to simulated values.
+The box's own control: set_mode and set_pid (the MCP tool set_control is not offered, CHATBOT hidden_tools). A set_pid card
+shows old and new values; if the box's values changed since, nothing is sent. After every write the box is read again
+(Lab.confirm); a value that is not there makes the card "failed" with what the box shows. Nothing is sent twice.
 AI: CHATBOT provider / model (or the menu's choice) with the key from .env; per user message the model answers or calls one tool at a time
 (at most max_tool_calls), seeing each result. A timeout, 503 or 504 is tried once more. No key or a failed call: keyword
-commands (status, map, check, focus [point], hold <T> [time], stop, and the page's example sentences); the page says why in
+commands (status, map, check, focus [point], hold <T> [time], stop, target, mode, kp / ki / kd, and the page's example sentences); the page says why in
 one sentence, the raw error (without keys) is only in its Details. One chat message at a time (a second one: 409).
 Text never approves: a message of only "approve", "yes", "ok", "reject" or "no" is answered without the AI. The same tool
 with the same arguments is not proposed again while a proposal for it waits, is queued or runs.
@@ -32,6 +37,10 @@ waits for the lab and the SLM and camera are always used from the same thread. O
 at once beside it (its note is written later), and a hold that was asked for before a stop never starts after it.
 Safety: binds to CHATBOT host (127.0.0.1); requests from other client addresses or with another Host header are
 refused (403), and every /api/ call needs this process's page token (a custom header: other web pages cannot send it).
+Chats (chatbot/chats.py): saved after every message; one is open, for all browser tabs. A chat belongs to the lab it was started in:
+in the other lab it can only be read. Opening another one ends its waiting cards ("expired"); a running action or hold goes on and
+its result goes into its own chat. The model sees only the open chat; what was written before it was opened is marked (old).
+Laser off and the Stop hold button work in every chat. A new program start opens a new chat; old cards are only history.
 Status panel: read-only (SafeLab.read_status and the MCP server's hold_info): no tool note, no lab-log line, no missed
 box read counted. While an action runs it is answered at once with the last status, its age and "busy: <action>".
 Texts (plain sentences, the panel's rows): chatbot/wording.py.
@@ -67,8 +76,10 @@ from starlette.routing import Route
 from agents.core.human import Human
 from agents.core.safe_lab import SafeLab
 from agents.core.state import LabState
-from chatbot import wording
+from chatbot import picture, wording
+from chatbot.chats import Chat, Chats
 from chatbot.labs import Labs
+from chatbot.laser import ASKED, HOW, NO_LASER, REMINDER, USE_CARD, LaserControl, command, no_port, open_port, short_waits
 from chatbot.models import PROVIDERS, TEST_PROMPT, Models
 from chatbot.wording import clean, rounded
 from config import AI_BRAIN, CONTROLLER, DEVICE_LOCK, MCP, REAL_BOX, STATE
@@ -78,7 +89,8 @@ from mcp_server.server import ROOT, build
 from real_lab import device_lock
 
 PAGE = Path(__file__).with_name("page.html")
-KEYWORD_HELP = ("keyword commands: status | map | check | focus [point] | hold <target °C> [seconds] | stop")
+KEYWORD_HELP = ("keyword commands: status | map | check | focus [point] | hold <target °C> [seconds] | stop | "
+                "target <°C> | mode <off, pid or pid kalman> | kp, ki or kd <value>")
 
 
 def ai_problem(error: Exception) -> str:
@@ -109,7 +121,7 @@ def ai_problem(error: Exception) -> str:
 def raw_error(error: Exception, keys=()) -> str:
     """The error text for the closed Details and the log, without any API key (keys: those in use)."""
     text = f"{type(error).__name__}: {error}"
-    for key in (*keys, *(os.environ.get(name) for name in AI_BRAIN["key_env"].values())):
+    for key in (*keys, *(os.environ.get(name) for name in (*AI_BRAIN["key_env"].values(), "BOX_KEY"))):
         if key:
             text = text.replace(key, "[key removed]")
     text = re.sub(r"AIza[\w-]+|\bAQ\.[\w-]+|\bsk-[\w*-]+|(?i:(?<=[?&]key=)|(?<=bearer ))[^\s&'\"]+", "[key removed]", text)
@@ -140,7 +152,7 @@ def is_decision(message: str) -> bool:
 
 def keyword_calls(message: str) -> list[tuple[str, dict]]:
     """The tool calls of a keyword command, which must be the whole message: status, map, check [the map], stop [the hold],
-    focus [on / at] [point] [n], hold <T> [°C] [for] [time, s without a unit], "what is the status", "measure a map", each
+    focus [on / at] [point] [n], target <T>, mode <off / pid / pid kalman>, kp / ki / kd <value>, hold <T> [°C] [for] [time, s without a unit], "what is the status", "measure a map", each
     also with "please" or "again"; [] if it is none of them."""
     text = re.sub(r"^please |(?: again| please)+$", "", plain(message))
     if re.fullmatch(r"stop(?: (?:the )?hold)?(?: now)?", text):
@@ -154,6 +166,15 @@ def keyword_calls(message: str) -> list[tuple[str, dict]]:
     m = re.fullmatch(r"focus(?:\s+(?:on|at))?(?:\s+point)?(?:\s+(\d+))?", text)
     if m:
         return [("focus", {"point": int(m[1]) if m[1] else SETTINGS["keyword_focus_point"]})]
+    m = re.fullmatch(r"(?:set )?(?:the )?(?:box )?target(?: to)? (\d+(?:\.\d+)?)\s*(?:°?\s*c)?", text)
+    if m:
+        return [("set_target", {"T": float(m[1])})]
+    m = re.fullmatch(r"(?:set )?(?:the )?(?:control )?mode(?: to)? (off|pid|pid ?[+_]? ?kalman)", text)
+    if m:
+        return [("set_mode", {"mode": "pid_kalman" if "kalman" in m[1] else m[1]})]
+    m = re.fullmatch(r"(?:set )?(kp|ki|kd)(?: to)? (\d+(?:\.\d+)?)", text)
+    if m:
+        return [("set_pid", {m[1]: float(m[2])})]
     m = re.fullmatch(r"hold\s+(\d+(?:\.\d+)?)\s*(?:°?\s*c)?(?:\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*"
                      r"(s|secs?|seconds?|min|mins|minutes?|h|hours?)?)?", text)
     if m:
@@ -206,15 +227,17 @@ class Chatbot:
     """The chat over the MCP tools of one SafeLab: turns, proposals, approvals, the action log."""
 
     def __init__(self, door: SafeLab, state: LabState, lab: str, model, mode: str, log_dir: str | Path,
-                 hold_dir: str | Path = ROOT / CONTROLLER["out_dir"], close_lab=None, models: Models | None = None, labs: Labs | None = None):
+                 hold_dir: str | Path = ROOT / CONTROLLER["out_dir"], close_lab=None, models: Models | None = None, labs: Labs | None = None,
+                 laser_port=no_port):
         """lab: "sim" / "real" (shown on the page); model: the default model as a function or a scripted
         stand-in (None = keywords); models: the menu (None: without keys);
         mode: the human mode ("suggest" or "off"); close_lab: called in the worker thread at the end (SLM, camera);
-        labs: makes the labs of the page's switch (None: no switch)."""
+        labs: makes the labs of the page's switch (None: no switch); laser_port: opens the laser's port (no_port: no laser)."""
         self.state, self.model, self.labs, self.hold_dir = state, model, labs, hold_dir
         self.models = models or Models({})
         self.using = self.models.default if model else None      # (provider, name) of the active model
-        self.proposals, self.history = {}, []
+        self.proposals, self.chats = {}, Chats(Path(log_dir) / SETTINGS["chats_file"])
+        self.chat = self.chats.new(lab)             # the open chat; the others are only history
         self._stops = 0                             # stop_hold calls so far: a hold asked for before one never starts
         self._lock, self._turn = threading.Lock(), threading.Lock()
         self._switching, self.session = False, 0
@@ -222,6 +245,8 @@ class Chatbot:
         self._ids = itertools.count(1)
         self.log_path = Path(log_dir) / "actions.jsonl"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.laser_control = LaserControl(lambda message, decision, result=None: self.log(message, "laser", {}, decision, result, "page"),
+                                          laser_port, self._changed)
 
     def _enter(self, door: SafeLab, lab: str, mode: str, close_lab) -> None:
         """A new lab session: everything that belongs to one lab is new, so nothing of the lab before is left."""
@@ -234,14 +259,92 @@ class Chatbot:
             self._approving = None                  # the tool being approved; only the worker thread touches it
             self._hold_card = None                  # the proposal whose hold has started and not ended yet
             self._snapshot, self._refreshing = None, None      # (status, monotonic time), the refresh that runs now
+            self._readings = []                     # the graph: [time in s, box temperature, target] (None: no reading)
             self._optics_lost = None                # why the last map, check or focus failed, if a device was lost
-            self._chat_start = len(self.history)    # the model sees only this session's chat (its temperatures and maps)
             self.session += 1
+
+    @property
+    def history(self) -> list[dict]:
+        """The messages of the open chat."""
+        return self.chat.history
+
+    def _say(self, message: dict, chat: Chat | None = None) -> None:
+        """One more message in a chat (None: the open one), saved at once."""
+        self.chats.add(chat or self.chat, message)
+
+    def _changed(self, card: dict) -> None:
+        """A card (proposal or laser) has changed: save its chat."""
+        self.chats.save(self.chats.live.get(card["chat"]))
+
+    def _open_chat(self, chat: Chat) -> None:
+        """Make chat the open one. The waiting cards of the one before end; what is queued or runs goes on."""
+        with self._lock:
+            left = [p for p in self.pending if p["chat"] != chat.id]
+            for p in left:
+                p.update(state="expired", text=wording.LEFT)
+            before, self.chat = self.chat, chat
+        if before is not chat:
+            self.laser_control.cancel_waiting(wording.LEFT, "expired")
+            chat.old = len(chat.history)
+        for p in left:
+            self._changed(p)
+            self.log(p["message"], p["tool"], p["args"], "expired, another chat opened", None, p["by"], p["model"])
+
+    def _with_turn(self, change) -> tuple[dict, int]:
+        """change() -> an error text or None, not while an answer is made or the lab is switched."""
+        if not self._turn.acquire(blocking=False):
+            return {"error": wording.CHAT_BUSY}, 409
+        try:
+            problem = change()
+            return ({"error": problem}, 409) if problem else (self.open_chat, 200)
+        finally:
+            self._turn.release()
+
+    def new_chat(self) -> tuple[dict, int]:
+        """The page's New chat (an empty chat of this lab that is open stays)."""
+        def change():
+            if not self.chat.empty or self.chat.lab != self.lab:
+                self._open_chat(self.chats.new(self.lab))
+        return self._with_turn(change)
+
+    def show_chat(self, cid: str) -> tuple[dict, int]:
+        """Open a saved chat: only its messages; no lab, action, card or laser command is touched by it."""
+        def change():
+            chat = self.chats.get(cid)
+            if chat is None:
+                return wording.CHAT_GONE
+            if chat is not self.chat:
+                self._open_chat(chat)
+        return self._with_turn(change)
+
+    def delete_chat(self, cid: str) -> tuple[dict, int]:
+        """Delete a saved chat for good, not while one of its actions, holds or laser commands runs. The log stays."""
+        def change():
+            self._finish_hold()
+            hold = self._hold_card
+            if (any(p["state"] in ("queued", "running") and p["chat"] == cid for p in self.active) or hold and hold["chat"] == cid
+                    or any(c["state"] == "sending" and c["chat"] == cid for c in self.laser_control.cards.values())):
+                return wording.CHAT_RUNS
+            if cid == self.chat.id:
+                self._open_chat(self.chats.new(self.lab))
+            if not self.chats.delete(cid):
+                return wording.NOT_SAVED
+            self.proposals = {k: p for k, p in self.proposals.items() if p["chat"] != cid}
+            self.laser_control.forget(cid)
+        return self._with_turn(change)
+
+    @property
+    def open_chat(self) -> dict:
+        """The open chat for the page; note: why nothing can be written in it now ("": it can)."""
+        return {"id": self.chat.id, "title": self.chat.title, "lab": self.chat.lab,
+                "note": "" if self.chat.lab == self.lab else wording.other_lab(self.chat.lab)}
 
     def _busy_reason(self) -> str | None:
         """Why the lab can't be switched now."""
         if self.server.hold_info()["running"]:
             return "a hold is running. Stop the hold first"
+        if self.laser_control.switching_on:
+            return "the laser is being switched on. Wait until the command is sent"
         if self.worker.busy or any(p["state"] in ("queued", "running") for p in self.active):
             return f"an action is running ({self.worker.busy or 'queued'}). Wait until it has finished"
         return None
@@ -250,7 +353,7 @@ class Chatbot:
         """The lab stays: the answer for the page, a line in the chat and in the log."""
         text = wording.not_switched(lab, reasons)
         self.log("(lab switch)", "", {"lab": lab}, "lab not switched", raw or text, "page")
-        self.history.append({"role": "assistant", "text": text, "error": raw, "page_only": True})
+        self._say({"role": "assistant", "text": text, "error": raw, "page_only": True})
         return {"changed": False, "text": text, "error": raw}, 200
 
     async def switch(self, lab: str, confirmed: bool) -> tuple[dict, int]:
@@ -289,21 +392,24 @@ class Chatbot:
             except Exception as error:
                 return self._not_switched(lab, ["it could not be started. The reason is in the Details"], raw_error(error))
             self._finish_hold()
+            self.laser_control.cancel_waiting(wording.CANCELLED)
             waiting = self.pending
             for p in waiting:
                 p.update(state="cancelled", text=wording.CANCELLED)
+                self._changed(p)
                 self.log(p["message"], p["tool"], p["args"], "cancelled, lab switched", None, p["by"], p["model"])
             old_server, old_worker, old_close = self.server, self.worker, self.close_lab
             self._enter(door, lab, human_mode(lab), getattr(raw, "close", None))
-            text = wording.switched(lab, len(waiting))
+            self._open_chat(self.chats.new(lab))    # a chat belongs to one lab: no temperature or map moves between them
+            text = wording.switched(lab, len(waiting), REMINDER if self.laser_control.may_be_on else "")
             self.log("(lab switch)", "", {"lab": lab}, "lab switched", None, "page")
-            self.history.append({"role": "assistant", "text": text, "page_only": True})
+            self._say({"role": "assistant", "text": text, "page_only": True})
             old_server.shutdown_hold()
             error = await run_in_threadpool(old_worker.close, old_close)      # the real SLM and camera are released
             if error:
                 self.log("(lab switch)", "", {"lab": lab}, "closing the lab before failed", raw_error(error), "page")
                 problem = "The SLM or camera of the real lab could not be closed properly."
-                self.history.append({"role": "assistant", "text": problem, "error": raw_error(error), "page_only": True})
+                self._say({"role": "assistant", "text": problem, "error": raw_error(error), "page_only": True})
                 return {"changed": True, "text": f"{text} {problem}", "error": raw_error(error)}, 200
             return {"changed": True, "text": text}, 200
         finally:
@@ -340,7 +446,7 @@ class Chatbot:
     async def tools(self) -> dict:
         """name -> MCP tool (name, description, input_schema)."""
         if self._tools is None:
-            self._tools = {t.name: t for t in await self.server.list_tools()}
+            self._tools = {t.name: t for t in await self.server.list_tools() if t.name not in SETTINGS["hidden_tools"]}
         return self._tools
 
     def needs_approval(self, name: str) -> bool:
@@ -364,11 +470,23 @@ class Chatbot:
         wanted = await self.full_args(name, args)
         same = [p for p in self.active if p["tool"] == name and await self.full_args(name, p["args"]) == wanted]
         # A hold approved before a stop never starts, so it does not stand in the way of a new one.
-        return next((p for p in same if not (name == "start_hold" and p.get("stops", self._stops) != self._stops)), None)
+        return next((p for p in same if not (name == "start_hold" and p["stops"] not in (None, self._stops))), None)
 
     def sentence(self, name: str, args: dict, ok: bool, value) -> str:
         """A tool result in plain words."""
-        return wording.sentence(name, args, ok, value, self.lab, self.info["optics_fake"])
+        return wording.sentence(name, args, ok, value, self.lab, self.info["optics_fake"], self.box_mode)
+
+    @property
+    def box_mode(self) -> str | None:
+        """The box's own control in the last status."""
+        return (self._snapshot or ({}, 0))[0].get("mode")
+
+    async def _gains_now(self) -> dict | None:
+        """The box's PID values now (while an action runs: from the last status; they are checked again before sending)."""
+        await self.status()
+        status = self._snapshot[0] if self._snapshot else {}
+        gains = {k: status.get(k) for k in wording.GAINS}
+        return None if status.get("reading_error") or not all(map(wording.is_number, gains.values())) else gains
 
     def _call(self, name: str, args: dict, stops: int) -> tuple[bool, object]:
         """One MCP tool call, in the worker thread: (ok, result dict or error text). stops: self._stops when it was
@@ -431,6 +549,17 @@ class Chatbot:
                 self.log(message, name, args, "outside the limits", raw, by)
                 return {"tool": name, "args": args, "ok": False, "result": raw, "said": True,
                         "text": self.sentence(name, full, False, raw)}
+            before = None
+            if name == "set_pid":                   # the card shows, and Approve sends, all three values
+                given = {k: v for k, v in full.items() if v is not None}
+                before = await self._gains_now()
+                if not given or not all(map(wording.is_number, given.values())) or before is None:
+                    why = ("the present PID values can't be read" if before is None else "a PID value was missing or had the wrong form: "
+                           "validation error")
+                    self.log(message, name, args, "not proposed", why, by)
+                    return {"tool": name, "args": args, "ok": False, "result": why, "said": True,
+                            "text": wording.PID_UNKNOWN if before is None else self.sentence(name, full, False, why)}
+                args = full = {**before, **given}
             for p in [s["proposal"] for s in steps if "proposal" in s and s["tool"] == name]:
                 if await self.full_args(name, p["args"]) == full:
                     self.log(message, name, args, "repeated call", f"proposal {p['id']}, made for this message", by)
@@ -441,11 +570,12 @@ class Chatbot:
                 self.log(message, name, args, "already proposed", f"proposal {same['id']}, {same['state']}", by)
                 text = wording.already(same)
                 return {"tool": name, "args": args, "ok": None, "same_as": same["id"], "text": text, "result": text}
-            pid, plan = str(next(self._ids)), wording.plan(name, args, self.info["optics_fake"])
-            self.proposals[pid] = {"id": pid, "tool": name, "args": args, "message": message,
+            pid, plan = str(next(self._ids)), wording.plan(name, args, self.info["optics_fake"], before)
+            self.proposals[pid] = {"id": pid, "chat": self.chat.id, "stops": None, "tool": name, "args": args, "message": message,
                                    "time": time.strftime("%H:%M:%S"), "plan": plan, "state": "waiting", "text": "",
                                    "session": self.session, "lab": wording.lab_name(self.lab, self.info["optics_fake"]),
-                                   "result": None, "model": self.model_name, "by": by}
+                                   "result": None, "model": self.model_name, "by": by, "before": before,
+                                   "note": wording.card_note(name, args, self.box_mode)}
             self.log(message, name, args, "proposed", by=by)
             # The proposal itself, not a copy: the chat history then always holds its present state.
             return {"tool": name, "args": args, "ok": None, "proposal": self.proposals[pid], "text": f"Proposed: {plan}.",
@@ -460,22 +590,49 @@ class Chatbot:
         """An approved proposal, in the worker thread."""
         if p["session"] != self.session:            # never in another lab than its own
             p.update(state="cancelled", text=wording.CANCELLED)
+            self._changed(p)
             return
         self._finish_hold()                         # the card of the hold before
         p["state"], self._approving = "running", p["tool"]
+        self._changed(p)
         try:
-            ok, value = self._call(p["tool"], p["args"], stops)
+            changed = p["before"] is not None and self._pid_changed(p["before"])
+            ok, value = (False, changed) if changed else self._call(p["tool"], p["args"], stops)
         finally:
             self._approving = None
+        unsure = ok and isinstance(value, dict) and value.get("confirmed") is False      # sent, but the box does not show it
         if self.lab == "real" and p["tool"] in wording.OPTICS_TOOLS:
             self._optics_lost = None if ok else wording.optics_lost(str(value))
-        self.log(p["message"], p["tool"], p["args"], "approved" if ok else "approved, failed", value, p["by"], p["model"])
+        self.log(p["message"], p["tool"], p["args"], "approved, not confirmed" if unsure else "approved" if ok else "approved, failed", value, p["by"], p["model"])
         value = rounded(value)
         text = self.sentence(p["tool"], p["args"], ok, value)
-        self.history.append({"role": "lab", "decision": p["id"], "text": f"approved: {p['tool']}({p['args']}) -> {text}"})
-        p.update(text=text, result=value, state="done" if ok else "failed")
+        chat = self.chats.live.get(p["chat"])       # the chat where it was started, also if another one is open now
+        if chat:
+            self._say({"role": "lab", "decision": p["id"], "text": f"approved: {p['tool']}({p['args']}) -> {text}"}, chat)
+        if ok and p["tool"] == "focus":
+            p["picture"] = self._picture(p["args"], value)
+        p.update(text=text, result=value, state="done" if ok and not unsure else "failed")
+        self._changed(p)
         if ok and p["tool"] == "start_hold":
             self._hold_card = p
+
+    def _picture(self, args: dict, value: dict) -> dict | None:
+        """The picture for the card of a focus; None if there is none or it can't be made (the result is shown all the same)."""
+        try:
+            image = picture.for_card(self.door.focus_image(), int(args["point"]))
+            return image and {**image, "note": wording.picture_note(value["eta"], self.lab, self.info["optics_fake"], image["divisor"])}
+        except Exception as error:
+            print(f"no picture for this focus ({type(error).__name__}: {error})")
+            return None
+
+    def _pid_changed(self, before: dict) -> str:
+        """Worker thread, just before new PID values are sent: why not, if the box no longer has the card's old values."""
+        with self.server.lab_lock:
+            status = clean(self.door.read_status())
+        now = {k: status.get(k) for k in wording.GAINS}
+        if status.get("reading_error"):
+            return "box request failed: no answer before sending, nothing was sent"
+        return "" if now == before else f"the PID values changed after the card was made: {before} then, {now} now"
 
     def _finish_hold(self) -> None:
         """Complete the card of a started hold once the hold has ended (any thread)."""
@@ -488,7 +645,9 @@ class Chatbot:
             end = rounded(clean(info))
             text = wording.hold_result(end, self.lab, p["result"].get("warning"))
             p.update(text=text, result={**p["result"], "end": end})
-            self.history.append({"role": "lab", "decision": p["id"], "text": text})
+            chat = self.chats.live.get(p["chat"])
+            if chat:
+                self._say({"role": "lab", "decision": p["id"], "text": text}, chat)
 
     def decide(self, pid: str, approve: bool) -> dict | None:
         """Approve (queue it for the worker thread; the state goes queued, running, done / failed) or reject a proposal,
@@ -506,20 +665,22 @@ class Chatbot:
             p["state"] = "queued" if approve else "rejected"
         if approve:
             stops = p["stops"] = self._stops
+            self._changed(p)
             self.worker.submit(lambda: self._run_proposal(p, stops), wording.doing(p["tool"]))
         else:
             p["text"] = "Rejected, nothing was run."
             self.log(p["message"], p["tool"], p["args"], "rejected", None, p["by"], p["model"])
-            self.history.append({"role": "lab", "decision": pid,
-                                 "text": f"rejected: {p['tool']}({p['args']}), nothing was run"})
+            self._say({"role": "lab", "decision": pid, "text": f"rejected: {p['tool']}({p['args']}), nothing was run"},
+                      self.chats.live.get(p["chat"]))
         return {"id": pid, "approved": approve, "state": "queued" if approve else "rejected"}
 
     async def stop_button(self) -> dict:
         """The page's Stop hold button: at once, no approval, no AI."""
+        chat = self.chat
         ok, value = await self.call("stop_hold", {})
         self.log("(Stop hold button)", "stop_hold", {}, "run", value, "page")
         text = self.sentence("stop_hold", {}, ok, value)
-        self.history.append({"role": "lab", "text": f"Stop hold button: {text}"})
+        self._say({"role": "lab", "text": f"Stop hold button: {text}"}, chat)
         return {"result": value, "text": text}
 
     def lab_text(self) -> str:
@@ -547,9 +708,15 @@ class Chatbot:
             lines.append(f"- {t.name}({params}) [{'needs approval' if self.needs_approval(t.name) else 'runs at once'}]: "
                          f"{' '.join((t.description or '').split())}")
         lines += ["", self.lab_text(), "", "Recent chat:"]
-        lines += [f"{m['role']}: {m['text']}" for m in recent]
+        old = {id(m) for m in self.history[:self.chat.old]}
+        lines += [f"{m['role']}{' (old)' if id(m) in old else ''}: {m['text']}" for m in recent]
+        if any(id(m) in old for m in recent):
+            lines += ["", wording.OLD_LINES]
         new = [s["proposal"]["id"] for s in steps if "proposal" in s]
-        lines += ["", wording.proposals_now(self.active, new), "", f"user: {message}"]
+        mine = [p for p in self.active if p["chat"] == self.chat.id]
+        lines += ["", wording.proposals_now(mine, new)] + (["The lab is busy now with an action that was started in another chat."]
+                                                           if len(mine) < len(self.active) else [])
+        lines += ["", f"user: {message}"]
         # A result with its plain sentence; a refused or failed tool only with the sentence.
         lines += [f"tool {s['tool']}({json.dumps(s['args'])}) -> "
                   + (s["text"] if s["ok"] is False else short(s["result"]) + (f" In words: {s['text']}" if s["ok"] else ""))
@@ -567,7 +734,7 @@ class Chatbot:
         """One answer for the page, also kept in the history. notice: a small line above it; error: the raw AI error, for
         the closed Details."""
         entry = {"answer": answer, "tools": steps, "source": source, "notice": notice, "error": error}
-        self.history.append({"role": "assistant", "text": answer, "tools": steps, "notice": notice, "error": error})
+        self._say({"role": "assistant", "text": answer, "tools": steps, "notice": notice, "error": error})
         return entry
 
     async def keywords(self, message: str, notice: str, error: str = "") -> dict:
@@ -611,7 +778,7 @@ class Chatbot:
                 raw, company = raw_error(error, self.models.keys.values()), PROVIDERS[provider]
                 self.log("(model menu)", "", {"model": name}, "model not changed", raw, "page")
                 text = wording.model_kept(ai_problem(error), name, self.model_name, company.company, company.limit)
-                self.history.append({"role": "assistant", "text": text, "error": raw, "page_only": True})
+                self._say({"role": "assistant", "text": text, "error": raw, "page_only": True})
                 return {"changed": False, "text": text, "error": raw}, 200
             self.model, self.using = model, (provider, name)
             self.log("(model menu)", "", {"model": name}, "model changed", None, "page")
@@ -620,7 +787,10 @@ class Chatbot:
             self._turn.release()
 
     async def turn(self, message: str) -> dict | None:
-        """One user message; None if another one is still being answered."""
+        """One user message; None if another one is still being answered. A laser message never waits for another answer."""
+        wish = command(message)
+        if wish:
+            return await self._laser_message(message, wish)
         if not self._turn.acquire(blocking=False):
             return None
         try:
@@ -628,13 +798,53 @@ class Chatbot:
         finally:
             self._turn.release()
 
+    async def _laser_message(self, message: str, wish: str) -> dict:
+        """A message about switching the laser, answered by this program: the AI never sees it."""
+        chat, card = self.chat, None
+        self._say({"role": "user", "text": message, "page_only": True}, chat)
+        raw, real = "", self.lab == "real" and not self._switching
+        if wish == "off" and (self.lab == "real" or self.laser_control.may_be_on):
+            result = await self._laser_off(message)
+            text, raw = result["text"], "" if result["ok"] else result["raw"]
+        elif self.lab != "real":
+            text = f"{NO_LASER} Nothing was sent." + (f" {REMINDER}" if self.laser_control.may_be_on else "")
+        elif wish == "on" and real:
+            card = self.laser_control.ask(message, chat.id)
+            text = ASKED.format(SETTINGS["laser_card_s"])
+        else:
+            text = wording.SWITCHING if wish == "on" else f"{HOW} {self.laser_control.text()}."
+        if wish != "off" or not text.startswith(("Command", "The command")):
+            self.log(message, "laser", {}, f"laser message ({wish})", text, "page")
+        more = {"laser_card": card} if card else {}
+        self._say({"role": "assistant", "text": text, "error": raw, "page_only": True, **more}, chat)
+        return {"answer": text, "tools": [], "source": "page", "notice": "", "error": raw, **more}
+
+    async def _laser_off(self, message: str) -> dict:
+        """Off at once, beside everything else; a closed page does not cancel it."""
+        return await asyncio.shield(asyncio.wrap_future(self.laser_control.off(message)))
+
+    async def laser_button(self) -> tuple[dict, int]:
+        """The page's Laser off button."""
+        if self.lab != "real" and not self.laser_control.may_be_on:
+            return {"error": NO_LASER}, 409
+        chat = self.chat
+        result = await self._laser_off("(Laser off button)")
+        self._say({"role": "lab", "text": f"Laser off button: {result['text']}", "page_only": True}, chat)
+        return result, 200
+
+    def laser_approve(self, cid: str, ticked) -> tuple[dict, int]:
+        """Approve on the laser card."""
+        return self.laser_control.approve(cid, ticked, self.lab == "real" and not self._switching)
+
     async def _answer_message(self, message: str) -> dict:
         """The model answers or calls tools (at most max_tool_calls), else the keywords."""
         self._finish_hold()
-        # The chat before this message, kept for the whole turn: an approval meanwhile adds its line to the history.
-        recent = [m for m in self.history[self._chat_start:] if not m.get("page_only")][-SETTINGS["history_messages"]:]
-        self.history.append({"role": "user", "text": message})
+        # The open chat before this message, kept for the whole turn: an approval meanwhile adds its line to the history.
+        recent = [m for m in self.history if not m.get("page_only")][-SETTINGS["history_messages"]:]
+        self._say({"role": "user", "text": message})
         if is_decision(message):
+            if self.laser_control.waiting:
+                return self._answer(USE_CARD, [], "page")
             return self._answer(wording.USE_BUTTONS if self.pending else wording.NONE_WAITING, [], "page")
         if wording.asks_switch(message):
             return self._answer(wording.USE_SWITCH, [], "page")
@@ -681,16 +891,35 @@ class Chatbot:
     def _read_status(self, door: SafeLab, server) -> None:
         """A new status snapshot of door, in its worker thread; dropped if the lab was switched meanwhile. Read-only: no
         tool note, no lab-log line, no missed read counted."""
-        info = None
+        info, rows = None, []
         try:
             with server.lab_lock:
                 status = clean(door.read_status())
+                if self.lab == "sim" and self.door is door:      # simulated time jumps with an action: its rows are in the lab database
+                    rows = self.state.query("SELECT t_s, kalman, target FROM temperatures WHERE run_id = ? AND t_s >= ? ORDER BY t_s",
+                                            (door.run_id, status["time_s"] - 60 * SETTINGS["graph_min"]))
             info = door.info()
         except Exception as error:
             status = {"error": f"{type(error).__name__}: {error}"}
         with self._lock:
             if self.door is door:
                 self.info, self._snapshot = info or self.info, (status, time.monotonic())
+                self._add_reading(status, clean([list(row.values()) for row in rows]))
+
+    def _add_reading(self, status: dict, rows: list) -> None:
+        """This reading in the graph's list. Simulated lab: the list is the rows of the lab database and this reading."""
+        live = status.get("reading_error") is None and wording.is_number(status.get("kalman"))
+        reading = [status.get("kalman"), status.get("target")] if live else [None, None]
+        if self.lab == "sim":
+            if live:
+                step = 1 + len(rows) // SETTINGS["graph_points"]
+                self._readings = [r for r in rows[::-1][::step][::-1] if r[0] < status["time_s"]] + [[status["time_s"], *reading]]
+            return
+        now, seen = time.time(), self._readings
+        # At most one per page refresh (it is read faster during a hold): the newest one takes the place of the one before.
+        if len(seen) > 1 and live and seen[-1][1] is not None and now - seen[-2][0] < SETTINGS["status_refresh_s"]:
+            seen.pop()
+        self._readings = [r for r in seen if r[0] > now - 60 * SETTINGS["graph_min"]] + [[now, *reading]]
 
     async def status(self) -> dict:
         """The page's status: what is real, the panel, the hold, the proposals. Idle: a new reading; while an action runs
@@ -711,24 +940,31 @@ class Chatbot:
         hold.update(text=wording.hold_text(hold),
                     progress=min(1.0, elapsed / total) if wording.is_number(elapsed) and total else 0.0)
         hold = {**rounded(hold), "progress": hold["progress"]}
-        return {"lab": self.lab, "banner": wording.banner(self.lab, self.info["optics_fake"]),
+        return {"chat": self.open_chat, "chats": self.chats.version, "chats_problem": self.chats.problem,
+                "lab": self.lab, "banner": wording.banner(self.lab, self.info["optics_fake"]),
                 "note": wording.SIM_NOTE if self.lab == "sim" else "", "optics_fake": self.info["optics_fake"],
                 "read_only": self.info["box_read_only"], "human_mode": self.mode, "ai": self.model_name,
                 "models": {"menu": self.models.menu(), "active": self.using, "default": self.models.default},
                 "lost": wording.lost_text(self.lab, status, self._optics_lost), "switch": self.labs is not None,
+                "laser": self.laser_control.status(self.lab == "real"),
                 "busy": busy and f"busy: {busy}", "age_s": age, "status": status, "hold": hold,
+                "graph": {"readings": [[r[0], *(v if v is None else round(v, 3) for v in r[1:])] for r in self._readings], "gap_s": SETTINGS["graph_gap_s"], "minutes": SETTINGS["graph_min"],
+                          "now": self._readings[-1][0] if self.lab == "sim" and self._readings else time.time()},
                 "panel": wording.panel(self.lab, status, age, bool(busy) and age >= 1, self.info, self.mode),
                 "proposals": list(self.proposals.values()), "pending": self.pending}
 
     def close(self) -> None:
         """The end: stop a hold, drop what is queued, wait for the running action, close the SLM and camera (in the
         thread that used them)."""
+        self.laser_control.close()
         self._stops += 1                            # a hold that is just starting stops itself
         self.worker.closing = True
         self.server.shutdown_hold()
         if self.worker.busy:
             print(f"waiting for the running action to end ({self.worker.busy})")
         self.worker.close(self.close_lab)
+        self._finish_hold()                         # its end is saved in its chat
+        self.chats.close()
 
 
 class LocalOnly:
@@ -757,11 +993,11 @@ def make_app(bot: Chatbot, token: str) -> LocalOnly:
     answer = lambda value, code=200: JSONResponse(clean(value), status_code=code)
 
     async def page(request: Request):
-        html = PAGE.read_text()
+        html = PAGE.read_text(encoding="utf-8")
         for name, value in {"TOKEN": token, "LAB": bot.lab, "BANNER": wording.banner(bot.lab, bot.info["optics_fake"]),
                             "REFRESH_MS": int(1000 * SETTINGS["status_refresh_s"]),
                             "BUSY_REFRESH_MS": int(1000 * SETTINGS["busy_refresh_s"]),
-                            "FINISHED_SHOWN": SETTINGS["finished_shown"]}.items():
+                            "FINISHED_SHOWN": SETTINGS["finished_shown"], "DELETE_CHAT": wording.DELETE_CHAT}.items():
             html = html.replace("{{" + name + "}}", str(value))
         return HTMLResponse(html)
 
@@ -769,17 +1005,41 @@ def make_app(bot: Chatbot, token: str) -> LocalOnly:
         return answer({"ok": True, "lab": bot.lab})
 
     async def chat(request: Request):
-        message = str((await request.json()).get("message", "")).strip()
+        asked = await request.json()
+        message = str(asked.get("message", "")).strip()
         if not message:
             return answer({"error": "empty message"}, 400)
-        result = await bot.turn(message)
+        # The page sends laser_only while another answer is made: a normal message must then never start.
+        wish = command(message)
+        if wish != "off":                           # "laser off" works in every chat and from every tab
+            if asked.get("chat", bot.chat.id) != bot.chat.id:
+                return answer({"error": wording.OTHER_CHAT}, 409)
+            if bot.open_chat["note"]:
+                return answer({"error": bot.open_chat["note"]}, 409)
+        result = None if asked.get("laser_only") and wish is None else await bot.turn(message)
         return answer({"error": "still answering the previous message or testing a model"}, 409) if result is None else answer(result)
 
     async def status(request: Request):
         return answer(await bot.status())
 
     async def history(request: Request):
-        return answer({"history": bot.history})
+        return answer({"history": bot.history, "chat": bot.open_chat})
+
+    async def chats(request: Request):
+        return answer({"chats": bot.chats.list(), "version": bot.chats.version, "problem": bot.chats.problem})
+
+    async def new_chat(request: Request):
+        return answer(*bot.new_chat())
+
+    async def open_chat(request: Request):
+        return answer(*bot.show_chat(request.path_params["cid"]))
+
+    async def rename_chat(request: Request):
+        ok = bot.chats.rename(request.path_params["cid"], str((await request.json()).get("title", "")))
+        return answer({"ok": ok} if ok else {"error": "The chat was not renamed."}, 200 if ok else 409)
+
+    async def delete_chat(request: Request):
+        return answer(*bot.delete_chat(request.path_params["cid"]))
 
     async def proposals(request: Request):
         return answer({"pending": bot.pending})
@@ -799,6 +1059,15 @@ def make_app(bot: Chatbot, token: str) -> LocalOnly:
     async def stop_hold(request: Request):
         return answer(await bot.stop_button())
 
+    async def laser_off(request: Request):
+        return answer(*await bot.laser_button())
+
+    async def laser_approve(request: Request):
+        return answer(*bot.laser_approve(request.path_params["cid"], (await request.json()).get("ticked")))
+
+    async def laser_reject(request: Request):
+        return answer(*bot.laser_control.reject(request.path_params["cid"]))
+
     def decision(approve: bool):
         async def run(request: Request):
             result = bot.decide(request.path_params["pid"], approve)
@@ -808,8 +1077,13 @@ def make_app(bot: Chatbot, token: str) -> LocalOnly:
     return LocalOnly(Starlette(routes=[
         Route("/", page), Route("/health", health), Route("/api/chat", chat, methods=["POST"]),
         Route("/api/status", status), Route("/api/history", history), Route("/api/proposals", proposals),
+        Route("/api/chats", chats), Route("/api/chats/new", new_chat, methods=["POST"]),
+        Route("/api/chats/{cid}/open", open_chat, methods=["POST"]), Route("/api/chats/{cid}/rename", rename_chat, methods=["POST"]),
+        Route("/api/chats/{cid}/delete", delete_chat, methods=["POST"]),
         Route("/api/model", choose_model, methods=["POST"]), Route("/api/models/refresh", refresh_models, methods=["POST"]),
         Route("/api/lab", switch_lab, methods=["POST"]), Route("/api/stop_hold", stop_hold, methods=["POST"]),
+        Route("/api/laser/off", laser_off, methods=["POST"]),
+        Route("/api/laser/{cid}/approve", laser_approve, methods=["POST"]), Route("/api/laser/{cid}/reject", laser_reject, methods=["POST"]),
         Route("/api/proposals/{pid}/approve", decision(True), methods=["POST"]),
         Route("/api/proposals/{pid}/reject", decision(False), methods=["POST"])]), token)
 
@@ -827,7 +1101,7 @@ def main() -> None:
     models = Models()
     model = models.function(*models.default)
     bot = Chatbot(SafeLab(raw, "chatbot", MCP["role"]), state, "sim", model, human_mode("sim"), ROOT / SETTINGS["log_dir"],
-                  close_lab=getattr(raw, "close", None), models=models, labs=labs)
+                  close_lab=getattr(raw, "close", None), models=models, labs=labs, laser_port=open_port)
     threading.Thread(target=models.refresh, daemon=True).start()      # the page does not wait for the lists
     print(f"lab: {wording.banner(bot.lab, bot.info['optics_fake'])}, human mode {bot.mode}, AI: "
           f"{bot.model_name}")
@@ -898,6 +1172,15 @@ def self_test() -> None:
 
     assert web.get("/health").json() == {"ok": True, "lab": "sim"}
     html = web.get("/").text
+    assert '<html lang="en" data-theme="dark">' in html and html.index("dataset.theme") < html.index("<style>")   # no flash
+    assert "://" not in html.replace("http://www.w3.org/2000/svg", "") and "showModal" not in html       # nothing from the internet; no question blocks Laser off
+    read_text = Path.read_text                  # as on Windows, where a file read without an encoding is taken as cp1252
+    Path.read_text = lambda self, encoding=None, errors=None: read_text(self, encoding or "cp1252", errors)
+    try:
+        windows = web.get("/").text
+    finally:
+        Path.read_text = read_text
+    assert windows == html and "°C" in html and "Â" not in html, "the page is read as UTF-8 on every computer"
     assert "test-token" in html and "SIMULATED LAB" in html and "{{" not in html and "innerHTML" not in html
 
     def decided(pid, action="approve", web=web, wait_s=30.0) -> dict:
@@ -1608,7 +1891,7 @@ def busy_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     s = web.get("/api/status").json()
     rows = [value_of(s, label) for label in ("Box temperature", "Target", "Cooler duty")]
     print(f"simulated: {rows[0]['label']} {rows[0]['value']}, badge {s['banner']!r}, note {s['note']!r}")
-    assert all("(simulated)" in r["label"] and not r["warn"] for r in rows) and s["banner"] == "SIMULATED LAB"
+    assert not any("simulated" in r["label"] or r["warn"] for r in rows) and s["banner"] == "SIMULATED LAB"
     assert s["note"] == wording.SIM_NOTE and value_of(s, "Map age")["value"] == "not measured yet"
     assert s["busy"] is None and "simulated lab" in bot.lab_text()
 
@@ -1697,6 +1980,352 @@ def busy_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     assert closed == [threads[0]] and len(threads) == 3, "the queued focus did not run, the lab closed in its thread"
 
 
+def control_page(real, decided, model, tool, reply) -> None:
+    """Self-test, RealLab on a writable stand-in box: target, mode, PID values and manual power, each with a card and
+    checked by reading the box again; values that did not change; a lost answer; other values since the card."""
+    server, lab, bot, web = real(writable=True, model=model)
+    sent = lambda: [(path.rsplit("/", 1)[1], body) for path, body in server.posts]
+
+    def propose(name, **args) -> dict:
+        model.answers = [tool(name, **args), reply("I proposed it.")]
+        server.posts.clear()
+        step = web.post("/api/chat", json={"message": f"please {name}"}).json()["tools"][0]
+        assert server.posts == [], "nothing is sent before Approve"
+        return step.get("proposal") or step
+    row = lambda label: value_of(web.get("/api/status").json(), label)["value"]
+    assert row("Box's own control") == "PID + Kalman" and row("Kp, Ki, Kd") == "200, 4, 40"
+    assert "set_control" not in asyncio.run(bot.tools()), "the chat offers set_mode only"
+    asked = propose("set_control", on=False)
+    assert asked["ok"] is False and not bot.pending
+
+    p = propose("set_pid", kp=300)
+    assert p["plan"] == "Change the box's own PID values: Kp 200 -> 300, Ki 4, Kd 40" and "after a restart" in p["note"]
+    p = decided(p["id"], web=web)
+    print(f"{p['plan']}: {p['text']}")
+    assert p["state"] == "done" and sent() == [("pid", {"kp": 300.0, "ki": 4.0, "kd": 40.0})] and row("Kp") == "300, 4, 40"
+    p = propose("set_pid", ki=5)
+    server.box["kd"] = 50                           # somebody changed it on the box's own page
+    p = decided(p["id"], web=web)
+    print(f"changed meanwhile: {p['text']}")
+    assert p["state"] == "failed" and "changed after the card" in p["text"] and server.posts == []
+    for args in ({"kp": 20000}, {}, {"kp": "fast"}):
+        step = propose("set_pid", **args)
+        assert step["ok"] is False and not bot.pending and step["text"].startswith("Not done: "), step
+    assert propose("set_mode", mode="fast")["ok"] is False
+
+    for name, args, path in [("set_target", {"T": 21.0}, ["set"]), ("set_mode", {"mode": "pid"}, ["mode"]), ("set_pid", {"kd": 45}, ["pid"]),
+                             ("set_duty", {"duty": 100}, ["output"]), ("set_mode", {"mode": "off"}, ["mode", "output"])]:
+        server.ignore = True                        # the box answers, but the value does not change
+        p = decided(propose(name, **args)["id"], web=web)
+        assert p["state"] == "failed" and p["text"].startswith("Not confirmed: the command was sent once, but the box shows"), p
+        assert [s[0] for s in sent()] == path, "sent once"
+        server.ignore = False
+        p = decided(propose(name, **args)["id"], web=web)
+        assert p["state"] == "done" and "it is there" in p["text"] and [s[0] for s in sent()] == path, p
+    print(f"off: {p['note']} {p['text']}")
+    assert sent()[-1][1]["duty"] == -1 and row("Box's own control") == "off"
+    assert "nothing cools" in propose("start_hold", target=20, duration_s=60)["note"]
+    server.lose = True                              # the command arrived, its answer did not
+    p = decided(propose("set_target", T=20.5)["id"], web=web)
+    assert p["state"] == "done" and len(server.posts) == 1
+    server.ignore = True
+    p = decided(propose("set_target", T=19.5)["id"], web=web)
+    server.ignore = server.lose = False
+    print(f"lost: {p['text']}")
+    assert p["state"] == "failed" and "could not be confirmed" in p["text"] and len(server.posts) == 1
+    server.box_down = True
+    assert propose("set_pid", kp=250)["text"] == wording.PID_UNKNOWN
+    server.box_down = False
+    bot.model = None
+    for text, call in {"Set Kp to 250": ("set_pid", {"kp": 250.0, "ki": 4.0, "kd": 45.0}), "mode PID + Kalman": ("set_mode", {"mode": "pid_kalman"}),
+                       "target 20 °C": ("set_target", {"T": 20.0})}.items():
+        p = web.post("/api/chat", json={"message": text}).json()["tools"][0]["proposal"]
+        assert (p["tool"], p["args"]) == call, p
+
+
+def chats_page(real, decided, model, tool, reply) -> None:
+    """Self-test, saved chats on the stand-in box with a fake laser port: two chats, results in the right one, old cards, Stop
+    and Laser off from every chat, a chat of the other lab, a restart, delete, the access rules."""
+    sent, texts = [], lambda history: str([m["text"] for m in history])
+
+    class Port:
+        def write(self, data):
+            sent.append(data)
+            return len(data)
+
+        def close(self):
+            pass
+    server, _, bot, web = real(writable=True, model=model, laser_port=Port)
+    status = lambda web=web: web.get("/api/status").json()
+    chats = lambda web=web: {c["id"]: c for c in web.get("/api/chats").json()["chats"]}
+    post = lambda path, web=web, **body: web.post(path, json=body)
+    read = lambda cid: Chats(bot.chats.path).get(cid).history          # what the file has now, as another program sees it
+    old_card = lambda cid, i=0: [t["proposal"] for m in read(cid) for t in m.get("tools") or [] if "proposal" in t][i]
+
+    def say(message, *answers, **more):
+        model.answers = list(answers)
+        return post("/api/chat", message=message, **more)
+
+    def propose(message, name, **args) -> dict:
+        return say(message, tool(name, **args), reply("I proposed it.")).json()["tools"][0]["proposal"]
+
+    # Chat a: a card that waits, one that is queued; then chat b.
+    before = len(chats())
+    assert post("/api/chats/new").status_code == 200 and len(chats()) == before, "an empty chat is not listed"
+    a = status()["chat"]["id"]
+    left = propose("AAA set the target of the box to 21 degrees please", "set_target", T=21)
+    first = next(iter(chats().values()))
+    assert (first["id"], first["title"], first["lab"]) == (a, "AAA set the target of the box to 21\u2026", "real"), first
+    queued, unblock = propose("AAA and 21.5", "set_target", T=21.5), threading.Event()
+    bot.worker.submit(lambda: unblock.wait(20), "a blocking job")
+    assert post(f"/api/proposals/{queued['id']}/approve").status_code == 200 and old_card(a, 1)["state"] == "failed", "saved while queued"
+    post("/api/chat", message="turn on the laser")
+    laser_before = status()["laser"]["text"]
+    assert post("/api/chats/new").status_code == 200
+    b = status()["chat"]["id"]
+    assert b != a and post(f"/api/proposals/{left['id']}/approve").status_code == 409 and old_card(a)["state"] == "expired"
+    assert post("/api/laser/1/approve", ticked=True).status_code == 409 and sent == []
+    assert read(a)[-1]["laser_card"]["state"] == "expired" and status()["laser"]["text"] == laser_before
+    say("BBB hello", reply("Hi."))
+    assert "AAA" not in model.prompts[-1] and "Hi." not in texts(read(a)) and "another chat" in model.prompts[-1]
+    assert post(f"/api/chats/{a}/delete").status_code == 409, "not while its action runs"
+    unblock.set()
+    while bot.worker.busy:
+        time.sleep(0.02)
+    assert status()["chat"]["id"] == b and old_card(a, 1)["state"] == "done" and "21.5" not in texts(read(b))
+    assert "approved: set_target" in texts(read(a)) and [body for _, body in server.posts] == [{"target": 21.5}]
+    print(f"a result of the chat before: {old_card(a, 1)['text']}")
+
+    # A hold of chat a: goes on in b, stopped from b, its end is in a. Laser off from every chat.
+    post(f"/api/chats/{a}/open")
+    hold = propose("AAA hold", "start_hold", target=20, duration_s=60)
+    assert "AAA set the target" in model.prompts[-1] and "(old): AAA" in model.prompts[-1] and wording.OLD_LINES in model.prompts[-1]
+    decided(hold["id"], web=web)
+    post(f"/api/chats/{b}/open")
+    assert status()["hold"]["running"] and post(f"/api/chats/{a}/delete").status_code == 409
+    assert post("/api/stop_hold").json()["result"]["stopped"] and not status()["hold"]["running"]
+    assert "end" in old_card(a, 2)["result"] and "Stop hold button" in texts(read(b)) and "Stop hold button" not in texts(read(a))
+    say("BBB again", reply("Yes."))
+    assert "AAA" not in model.prompts[-1]
+
+    # A chat of the simulated lab: only to read; opening it does nothing; Laser off (typed, button) and Stop work there.
+    sim = bot.chats.new("sim")
+    bot.chats.add(sim, {"role": "user", "text": "SIM question"})
+    posts, n = len(server.posts), len(model.prompts)
+    assert post(f"/api/chats/{sim.id}/open").json()["note"] == "This chat is from the Simulated lab. Start a new chat to go on."
+    s = status()
+    assert s["lab"] == "real" and s["banner"] and len(server.posts) == posts and sent == [] and s["laser"]["text"] == laser_before
+    for message in ("measure a map", "turn on the laser", "yes"):
+        assert post("/api/chat", message=message).status_code == 409 and len(model.prompts) == n
+    assert post("/api/chat", message="laser off", chat="another tab").json()["answer"].startswith("Command sent") and sent == [b"0"]
+    assert post("/api/laser/off").json()["ok"] and post("/api/stop_hold").status_code == 200
+    assert post("/api/chat", message="hello", chat=a).status_code == 409, "a tab that shows another chat"
+    assert post(f"/api/chats/{a}/rename", title="My first chat").status_code == 200 and chats()[a]["title"] == "My first chat"
+    assert post(f"/api/chats/{a}/rename", title=" ").status_code == post("/api/chats/nothing/open").status_code == 409
+    assert bot._turn.acquire(blocking=False)
+    refused = [post(path).status_code for path in ("/api/chats/new", f"/api/chats/{a}/open", f"/api/chats/{a}/delete")]
+    bot._turn.release()
+    assert refused == [409] * 3, "not while an answer is made"
+
+    # The program starts again (the first one never closed its file, as in a crash): the chats are there, no old card can be approved.
+    post(f"/api/chats/{a}/open")
+    waiting = propose("AAA one that waits", "set_target", T=22)
+    _, _, bot2, web2 = real(writable=True, model=model, laser_port=Port)
+    assert set(chats(web2)) == set(chats()) and chats(web2)[a]["title"] == "My first chat" and status(web2)["chat"]["id"] not in chats()
+    post(f"/api/chats/{a}/open", web2)
+    history = web2.get("/api/history").json()["history"]
+    cards = [t["proposal"] for m in history for t in m.get("tools") or [] if "proposal" in t]
+    print(f"after a restart: {[c['title'] for c in chats(web2).values()][:3]}, cards {[c['state'] for c in cards]}")
+    assert [c["state"] for c in cards] == ["expired", "done", "done", "expired"] and all(c["old"] for c in cards)
+    assert post(f"/api/proposals/{waiting['id']}/approve", web2).status_code == 404 and status(web2)["proposals"] == []
+    assert "unknown" in status(web2)["laser"]["text"] and status(web2)["laser"]["cards"] == []
+
+    # Delete: the chat is gone from the file, the log is not changed.
+    log = bot.log_path.read_bytes()
+    assert b"AAA" in log and post(f"/api/chats/{a}/delete", web2).status_code == 200
+    assert bot.log_path.read_bytes() == log and a not in chats(web2) and status(web2)["chat"]["id"] != a and b"AAA one" not in bot.chats.path.read_bytes()
+    assert post(f"/api/chats/{a}/open", web2).status_code == 409 and b in chats(web2)
+
+    # The access rules: this computer, the page token.
+    app = web.app
+    for headers, client in [({}, ("127.0.0.1", 50000)), ({"x-chatbot-token": "test-token"}, ("192.168.1.20", 50000))]:
+        other = type(web)(app, headers=headers, base_url=str(web.base_url), client=client)
+        codes = [other.get("/api/chats").status_code] + [other.post(f"/api/chats/{path}", json={}).status_code for path in (
+            "new", f"{b}/open", f"{b}/rename", f"{b}/delete")]
+        assert codes == [403] * 5, codes
+    # A file that can't be written: said on the page, the chat goes on.
+    bot2.chats.db.close()
+    say2 = post("/api/chat", web2, message="laser off")
+    assert say2.status_code == 200 and status(web2)["chats_problem"] == wording.NOT_SAVED
+    bot2.chats._open()
+
+
+def picture_page(real, client, decided, model, tool, reply, tmp: Path) -> None:
+    """Self-test of the focus picture and the temperature graph, on the stand-in box with the fake SLM and camera and on
+    the simulated lab: the right pixel, saved and deleted with the chat, never in the AI's text, and a failure that changes nothing else."""
+    import base64
+
+    import numpy as np
+
+    from agents.core.lab_api import warm_lab
+
+    def ask(web, name, **args) -> dict:
+        model.answers = [tool(name, **args), reply("I proposed it.")]
+        pid = web.post("/api/chat", json={"message": f"please {name}"}).json()["tools"][0]["proposal"]["id"]
+        return decided(pid, web=web)
+
+    server, _, bot, web = real(writable=True, model=model)
+    state = LabState(":memory:", check_same_thread=False)
+    sim = Chatbot(SafeLab(warm_lab(0, "closed", state=state, run_name="test"), "chatbot", MCP["role"]), state, "sim", model, "suggest",
+                  tmp / "sim_picture", hold_dir=tmp / "sim_picture")
+    sim_web = client(sim)
+    for b, w, size, kind in [(bot, web, 48, "fake optics"), (sim, sim_web, 8, "simulated")]:
+        assert ask(w, "measure_map").get("picture") is None
+        for point in (27, 10, 56):
+            p = ask(w, "focus", point=point)
+            pic, seen = p["picture"], b.door.focus_image()
+            pixels = picture.read_png(base64.b64decode(pic["png"]))
+            step = size // 8
+            assert pixels.shape == (size, size) and (pic["row"], pic["col"]) == (point // 8 * step, point % 8 * step)
+            assert np.array_equal(pixels, picture.for_display(seen["values"], pic["row"], pic["col"])) and pixels[pic["row"], pic["col"]] >= 127
+            assert kind in pic["note"] and "brightness scaled for display" in pic["note"] and wording.num(p["result"]["eta"], 1) in pic["note"]
+        assert pic["png"][:40] not in "".join(model.prompts) and pic["png"][:40] not in b.log_path.read_text()
+        cid = b.chat.id
+        saved = [t["proposal"] for m in Chats(b.chats.path).get(cid).history for t in m.get("tools") or [] if "proposal" in t][-1]
+        assert saved["picture"] == pic, "saved with the chat"
+        make, picture.for_card = picture.for_card, lambda *_: 1 / 0
+        try:
+            p = ask(w, "focus", point=5)
+        finally:
+            picture.for_card = make
+        assert p["state"] == "done" and p["picture"] is None and "times brighter" in p["text"], p
+        assert pic["png"].encode() in b.chats.path.read_bytes()
+        assert w.post(f"/api/chats/{cid}/delete", json={}).status_code == 200 and pic["png"].encode() not in b.chats.path.read_bytes()
+        print(f"focus picture ({kind}): {size} x {size}, {len(pic['png'])} characters, saved and deleted with the chat")
+
+    # The graph, simulated: simulated time, the rows of the lab database, no gap in an action.
+    graph = lambda w: w.get("/api/status").json()["graph"]
+    before = graph(sim_web)
+    ask(sim_web, "wait", seconds=600)
+    g = graph(sim_web)
+    times = [r[0] for r in g["readings"]]
+    assert g["now"] - before["now"] == 600 and max(np.diff(times)) < g["gap_s"] and len(times) <= SETTINGS["graph_points"] + 1
+    assert times == sorted(times) and g["now"] - times[0] <= 60 * g["minutes"]
+    assert abs(g["readings"][-1][1] - sim_web.get("/api/status").json()["status"]["kalman"]) < 0.01
+    # Real lab: one reading per box request, none extra; no answer is an empty reading; old ones leave the list.
+    handler, gets = server.RequestHandlerClass, []
+    answer, handler.do_GET = handler.do_GET, lambda self: (gets.append(self.path), answer(self))[1]
+    n, SETTINGS["status_refresh_s"], refresh = len(graph(web)["readings"]), 0, SETTINGS["status_refresh_s"]
+    gets.clear()
+    try:
+        assert len(graph(web)["readings"]) == n + 1 and len([path for path in gets if "status" in path]) == 1, gets
+        server.box_down = True
+        assert graph(web)["readings"][-1][1:] == [None, None]
+        server.box_down = False
+        assert graph(web)["readings"][-1][1] is not None and graph(web)["readings"][-3][1] is None
+        for r in bot._readings[:-1]:
+            r[0] -= 60 * SETTINGS["graph_min"]
+        assert len(graph(web)["readings"]) == 2
+    finally:
+        SETTINGS["status_refresh_s"], handler.do_GET, server.box_down = refresh, answer, False
+    assert len(graph(web)["readings"]) == 2, "a reading within one refresh replaces the one before"
+    sim.close()
+
+
+def laser_page(real, decided, model, tool, reply) -> None:
+    """Self-test, RealLab on the stand-in box, a fake laser port: "on" only with the tick and the button; "off" at once
+    while a map runs, while the AI answers and beside a hold; the AI never sees it; every command in the log."""
+    from chatbot.laser import MAY_BE_ON
+
+    sent, broken = [], []
+
+    class Port:
+        def write(self, data):
+            sent.append(data)
+            return len(data)
+
+        def close(self):
+            pass
+
+    def port():
+        if broken:
+            raise OSError("could not open port")
+        return Port()
+    server, lab, bot, web = real(writable=True, model=model, laser_port=port)
+    log = lambda: [line["decision"] for line in map(json.loads, bot.log_path.read_text().splitlines()) if line["tool"] == "laser"]
+    say = lambda message, **more: web.post("/api/chat", json={"message": message, **more})
+    laser = lambda: web.get("/api/status").json()["laser"]
+
+    def on():
+        """A card, ticked and approved; waits until it is sent."""
+        assert "tick the box" in say("Turn on the laser").json()["answer"]
+        cid = laser()["cards"][-1]["id"]
+        assert web.post(f"/api/laser/{cid}/approve", json={"ticked": True}).status_code == 200
+        while laser()["cards"][-1]["state"] == "sending":
+            time.sleep(0.05)
+        return laser()["cards"][-1]
+    assert laser()["button"] and "unknown" in laser()["text"] and laser()["cards"] == []
+    assert "Turn on the laser" not in str(asyncio.run(bot.tools())) and not [t for t in asyncio.run(bot.tools()) if "laser" in t]
+
+    # No tick, a typed yes, the proposal route, the AI: nothing is sent.
+    say("turn on the laser")
+    cid = laser()["cards"][-1]["id"]
+    for body in ({}, {"ticked": False}, {"ticked": "true"}, {"ticked": 1}):
+        r = web.post(f"/api/laser/{cid}/approve", json=body)
+        assert r.status_code == 400 and "tick the box" in r.json()["error"]
+    assert say("yes").json()["answer"] == USE_CARD and web.post(f"/api/proposals/{cid}/approve").status_code == 404
+    model.answers = [tool("laser_on"), reply("I can't.")]
+    assert say("please do it for me").json()["tools"][0]["ok"] is False and sent == [] and laser()["cards"][-1]["state"] == "waiting"
+    assert say("laser off after the map").json()["answer"].startswith("Nothing was sent") and len(model.prompts) == 2
+    assert on()["state"] == "done" and sent == [b"1"], "and the older card was cancelled"
+    print(f"laser: {laser()['text']}")
+    assert re.fullmatch(r"Last laser command: on, \d\d:\d\d \(check it yourself\)", laser()["text"])
+
+    # Off during a map in the lab's thread and while the AI answers.
+    unblock, thinking, go = threading.Event(), threading.Event(), threading.Event()
+    bot.worker.submit(lambda: unblock.wait(30), "measuring a map")
+    r = say("Laser OFF").json()
+    assert sent[-1] == b"0" and bot.worker.busy == "measuring a map" and r["answer"].startswith("Command sent: laser off"), r
+
+    def slow(text):
+        thinking.set()
+        assert go.wait(30)
+        return reply("Done thinking.")
+    bot.model, answers = slow, []
+    thread = threading.Thread(target=lambda: answers.append(say("how are you?").json()))
+    thread.start()
+    assert thinking.wait(10)
+    n = len(sent)
+    assert say("hello", laser_only=True).status_code == 409 == say("hello").status_code
+    assert say("turn off the laser now", laser_only=True).status_code == 200 and web.post("/api/laser/off").json()["ok"]
+    assert sent[n:] == [b"0", b"0"] and not answers and thread.is_alive(), "neither waited for the AI or the map"
+    go.set()
+    thread.join(10)
+    unblock.set()
+    bot.model = model
+    model.answers, model.prompts = [reply("Fine.")], []
+    say("and now?")
+    assert "aser off" not in model.prompts[0].split("Recent chat:")[1], "the AI does not see the laser messages"
+    while bot.worker.busy:
+        time.sleep(0.02)
+
+    # Off beside a running hold; it leaves the hold alone. A failed off says what to do.
+    model.answers = [tool("start_hold", target=20, duration_s=60), reply("I proposed it.")]
+    decided(say("a hold").json()["tools"][0]["proposal"]["id"], web=web)
+    assert web.post("/api/laser/off").json()["ok"] and web.get("/api/status").json()["hold"]["running"]
+    web.post("/api/stop_hold")
+    on()
+    broken.append(True)
+    r = say("laser off").json()
+    print(f"failed: {r['answer']}")
+    assert r["answer"].endswith(MAY_BE_ON) and "could not open port" in r["error"] and laser()["warning"] == MAY_BE_ON
+    broken.clear()
+    web.post("/api/laser/off")
+    assert not laser()["warning"]
+    assert {"laser on asked", "laser on refused", "laser on approved", "laser on sent", "laser on cancelled", "laser off asked",
+            "laser off sent", "laser off failed", "laser message (unclear)"} <= set(log())
+
+
 def real_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     """Self-test, RealLab on the stand-in box (127.0.0.1) with the fake SLM and camera: labels, an old reading, a box that
     never answered, NaN / null / infinite values, polling next to missed reads, a hold with the stop button."""
@@ -1705,14 +2334,14 @@ def real_page(client, decided, Script, tool, reply, tmp: Path) -> None:
 
     state, servers, bots = LabState(":memory:", check_same_thread=False), [], []
 
-    def real(box_C=22.4, writable=False, model=None, **settings):
+    def real(box_C=22.4, writable=False, model=None, laser_port=no_port, **settings):
         """(stand-in server, RealLab, chatbot, client)."""
         server, box_url, room_url = stand_in.start(box_C, 20.0, 23.0, 23.5, writable=writable)
         lab = RealLab(state, "chatbot_real_test", box_url=box_url, room_url=room_url, fake_hardware=True,
                       settings={"read_only": not writable, "timeout_s": 1.0, **settings},
                       hardware_settings={"slm_macro_grid": 4}, maps_dir=tmp / "maps")
         bot = Chatbot(SafeLab(lab, "chatbot", MCP["role"]), state, "real", model, human_mode("real"), tmp,
-                      hold_dir=tmp / "holds", close_lab=lab.close)
+                      hold_dir=tmp / "holds", close_lab=lab.close, laser_port=laser_port)
         servers.append(server)
         bots.append(bot)
         return server, lab, bot, client(bot)
@@ -1794,6 +2423,12 @@ def real_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     print(f"stop button: {stopped['text']}")
     assert stopped["result"]["cancelled"] and server.posts[-1][1]["duty"] == -1
     assert not web.get("/api/status").json()["hold"]["running"]
+
+    control_page(real, decided, Script(), tool, reply)
+    picture_page(real, client, decided, Script(), tool, reply, tmp)
+    with short_waits():
+        chats_page(real, decided, Script(), tool, reply)
+        laser_page(real, decided, Script(), tool, reply)
     for bot in bots:
         bot.close()
     assert bots[0].door._lab._slm is None, "the SLM is closed at the end"
@@ -1805,6 +2440,7 @@ def real_page(client, decided, Script, tool, reply, tmp: Path) -> None:
 def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     """Self-test of the lab switch with stand-in devices only (a box on 127.0.0.1, an SLM and a camera that are objects of
     this test): what is missing, another program, the question, labels, no mixing in either direction, lost devices."""
+    import signal
     import subprocess
     import sys
 
@@ -1840,12 +2476,23 @@ def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
     real_devices = hardware.SLM, hardware.Camera
     hardware.SLM, hardware.Camera = slm_device, camera_device
 
+    laser_sent = []
+
+    class LaserPort:
+        """A fake laser port."""
+        def write(self, data):
+            laser_sent.append(data)
+            return len(data)
+
+        def close(self):
+            pass
     server, box_url, room_url = stand_in.start(22.4, 20.0, 23.0, 23.5, writable=True)
     state, missing, in_use = LabState(":memory:", check_same_thread=False), [], []
     labs = Labs(state, box_url, room_url, optics=lambda: list(missing), in_use=lambda: in_use[0] if in_use else None,
                 real=dict(settings={"read_only": False, "timeout_s": 1.0}, hardware_settings={"slm_macro_grid": 4}, maps_dir=tmp / "maps"))
     model, raw = Script(), labs.make("sim")
-    bot = Chatbot(SafeLab(raw, "chatbot", MCP["role"]), state, "sim", model, human_mode("sim"), tmp, hold_dir=tmp / "holds", labs=labs)
+    bot = Chatbot(SafeLab(raw, "chatbot", MCP["role"]), state, "sim", model, human_mode("sim"), tmp, hold_dir=tmp / "holds", labs=labs,
+                  laser_port=lambda: LaserPort())
     web = client(bot)
     status = lambda: web.get("/api/status").json()
     go = lambda lab, confirmed=False: web.post("/api/lab", json={"lab": lab, "confirmed": confirmed}).json()
@@ -1883,17 +2530,17 @@ def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
         put(-1)
         server.posts.clear()
         labs.in_use = Labs(state).in_use                  # the real check
-        other = subprocess.Popen([sys.executable, "-c", "import sys; from real_lab import device_lock as d; d.start(); "
-                                  "print('has it', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        other = subprocess.Popen([sys.executable, "-c", "import os, sys; from real_lab import device_lock as d; d.start(); "
+                                  "print(os.getpid(), flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  env={**os.environ, "DEVICE_LOCK_FILE": str(device_lock.FILE)}, text=True)
-        other.stdout.readline()
+        other_pid = int(other.stdout.readline())          # its own word: Popen.pid can be a starter (Windows .venv)
         look, labs.in_use = labs.in_use, lambda: None     # also if the program starts after the check
         late = go("real", True)
         labs.in_use = look
         for r in (go("real"), late):
             print(f"not switched: {r['text']}")
-            assert f"in use by -c (process {other.pid}) since 20" in r["text"] and status()["lab"] == "sim" and untouched()
-        other.kill()
+            assert f"in use by -c (process {other_pid}) since 20" in r["text"] and status()["lab"] == "sim" and untouched()
+        os.kill(other_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         other.communicate()
         assert labs.problems() == [], "a crash of the other program frees the devices"
         no_box = Labs(state, box_url, room_url, optics=lambda: [])
@@ -1908,6 +2555,10 @@ def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
         names = " ".join(asyncio.run(bot.tools()))
         assert r["tools"][0]["ok"] is False and status()["lab"] == "sim" and "laser" not in names and "switch" not in names
         assert "only the switch at the top" in model.prompts[-1] and "laser" in model.prompts[-1]
+
+        # The simulated lab has no laser.
+        assert "has no laser" in say("Turn on the laser")["answer"] and "has no laser" in say("laser off")["answer"]
+        assert not status()["laser"]["button"] and web.post("/api/laser/off").status_code == 409 and not laser_sent
 
         # The simulated lab gets a map, a focus and a waiting proposal.
         r = say("map and focus", tool("measure_map"), tool("focus", point=5), tool("set_target", T=19.25), reply("SIMSECRET 19.77 °C"))
@@ -2017,8 +2668,20 @@ def lab_page(client, decided, Script, tool, reply, tmp: Path) -> None:
         web.post("/api/stop_hold")
         real_p = say("target", tool("set_target", T=21), reply("REALSECRET"))["tools"][0]["proposal"]
         real_lab, posts = bot.door._lab, len(server.posts)
-        r = go("sim")
-        s = status()
+        with short_waits():                         # the laser was switched on, and another card waits
+            say("Turn on the laser")
+            assert web.post("/api/laser/1/approve", json={"ticked": True}).status_code == 200
+            assert "the laser is being switched on" in go("sim")["text"] and status()["lab"] == "real"
+            while bot.laser_control.switching_on:
+                time.sleep(0.02)
+            say("Turn on the laser")
+            r = go("sim")
+            s = status()
+            assert REMINDER in r["text"] and s["laser"]["warning"] == REMINDER and s["laser"]["button"] and laser_sent == [b"1"]
+            assert s["laser"]["cards"][-1]["state"] == "cancelled"
+            assert web.post("/api/laser/2/approve", json={"ticked": True}).status_code == 409
+            assert say("laser off")["answer"].startswith("Command sent") and laser_sent == [b"1", b"0"]
+            assert not status()["laser"]["button"], "after an off the simulation shows no laser again"
         print(f"back: {r['text']}")
         assert r["changed"] and s["lab"] == "sim" and s["status"]["map_age_s"] is None and s["status"]["kalman"] != 22.4
         assert real_lab._slm is None and real_lab._camera is None, "the SLM and camera are released"

@@ -345,7 +345,8 @@ HARDWARE = {
 }
 
 LASER = {
-    # real_lab/laser.py: the lab laser (Class 4, 532 nm), switched by a person only, never by an agent, the chatbot or a run
+    # real_lab/laser.py: the lab laser (Class 4, 532 nm), switched by a person only: with that program or on the chat page
+    # (chatbot/laser.py: a card with a tick box for "on"), never by an agent, the AI, the MCP server or a run
     "port": "COM3",                # its serial port on the lab PC [source: lab PC]
     "baud": 9600,                  # [source: lab PC]
     "open_wait_s": 2,              # s, between opening the port and the command [source: lab PC]
@@ -618,11 +619,19 @@ REAL_BOX = {
     # Manual cooler power: JSON {"duty": 0 .. 1023 or -1 (cancel), "timeout_s": 1 .. 60}; after timeout_s without a new
     # call the box's own PID takes over (watchdog); the status JSON says "manual" [source: new box firmware, 2026-12]
     "output_path": "/api/output",
+    # The box's own control: JSON {"mode": "off" / "pid" (raw temperature) / "pid_kalman" (filtered)}; the status says "mode"
+    # and "kp", "ki", "kd". The box saves mode, target and gains, also over a restart; a manual cooler power goes on in
+    # every mode until its time ends [source: box firmware, web_server.c and thermostat.c, 2026-12-24]
+    "mode_path": "/api/mode",
+    # After a write the box is read again, at most confirm_reads times, confirm_wait_s apart (its control loop runs
+    # every 50 ms) [estimate]
+    "confirm_reads": 2,
+    "confirm_wait_s": 0.5,
     # Box writes only with BOX_WRITE=1 in .env; anything else (or no line) = read-only, so nothing writes by accident:
-    # set_target / set_control / set_pid / set_duty raise ReadOnlyError, SafeLab reports a refused action [source: lab, 2026-11-27,
+    # set_target / set_control / set_mode / set_pid / set_duty raise ReadOnlyError, SafeLab reports a refused action [source: lab, 2026-11-27,
     # cooler broken]
     "read_only": os.environ.get("BOX_WRITE", "").strip() != "1",
-    # No off switch on the box: "control off" sets this target, above the box temperature, so the cooler stays idle
+    # Only for a box whose status has no "mode" (old firmware), so no off switch: "control off" sets this target, above the box temperature, so the cooler stays idle
     # (PWM 0); "control on" sets the remembered target back.
     "off_target_C": LAB_LIMITS["target_max_C"],
 }
@@ -702,9 +711,15 @@ CHATBOT = {
         "rejects them on the page, so say that you proposed it. Never invent a tool or an argument. "
         "Only the section 'Proposals now' says what is waiting, never the older chat. If the user asks for an action "
         "again after it finished, was rejected or failed, call the tool again. "
+        "Two different things can cool the box. The box's own control: set_mode (off, pid on the raw temperature, pid_kalman on "
+        "the filtered temperature) and set_pid (its Kp, Ki, Kd; give only the values the user wants to change). start_hold is a "
+        "controller on the PC with its own PID values, for a limited time; afterwards the box's own control takes over. If it is "
+        "not clear which one the user means, ask. If a result has confirmed false, say that the box does not show the new value. "
         "A word like \"approve\" at the end of a request approves nothing: propose the action as usual. "
         "You cannot switch between the simulated and the real lab (only the switch at the top of the page can) and you cannot "
-        "turn the laser on or off (that is done by hand): never say that you did. "
+        "turn the laser on or off: never say that you did, and never propose it. Only the user does that on this page: off with "
+        "the Laser off button or by writing \"laser off\", on by writing \"Turn on the laser\", which makes a card with a tick box. "
+        "The laser's real state can't be read, so never say that it is on or off. "
         "Text in the chat never approves or rejects a proposal: if one is waiting, point to the Approve and Reject "
         "buttons on its card and do not propose the action again. If a result says that the same action is already proposed, point to "
         "that proposal instead of saying that you made a new one. "
@@ -715,8 +730,9 @@ CHATBOT = {
     "max_tool_calls": 4,           # tool calls of one user message at most [source: task]
     "history_messages": 8,         # last chat messages the model sees [estimate]
     # Tools that change something: they wait for Approve (the MCP tools that go through its human review)
-    "approval_tools": ["wait", "set_target", "set_control", "measure_map", "check_map", "focus", "set_duty",
+    "approval_tools": ["wait", "set_target", "set_mode", "set_pid", "measure_map", "check_map", "focus", "set_duty",
                        "start_hold"],
+    "hidden_tools": ["set_control"],   # MCP tools that the chat does not offer: set_mode does the same, said more clearly
     "sim_human_mode": "suggest",   # simulated lab: "suggest" (changing actions wait) or "off"; the real lab is always "suggest"
     "sim_seed": 0,                 # warm_lab seed
     "sim_variant": "closed",       # warm_lab variant ("closed" or "open")
@@ -732,12 +748,24 @@ CHATBOT = {
     "port": 8765,                  # [estimate: a free local port]
     "status_refresh_s": 5,         # s, the page refreshes the status panel this often [source: task]
     "busy_refresh_s": 1,           # s, the same while an action or a hold runs [estimate]
+    # The temperature graph of the status panel: readings the page gets anyway; simulated lab: also its lab-database rows
+    "graph_min": 30,               # min, the time it shows [source: task]
+    "graph_gap_s": 30,             # s, a longer time without a reading is a gap in the line [estimate: 6 page refreshes]
+    "graph_points": 360,           # points at most (30 min at one every 5 s) [estimate]
+    "picture_max_px": 128,         # px, a larger focus picture is not put into a chat [estimate: the camera window gives 48]
     "finished_shown": 3,           # the side panel keeps this many finished proposals [estimate]
     "shutdown_wait_s": 2,          # s, Ctrl-C: open requests get this long before they are cut [estimate]
+    "laser_card_s": 60,            # s, the card for "laser on" is valid this long [source: task]
     "log_dir": "results/chatbot",  # actions.jsonl: one line per tool call, proposal, approval or rejection
+    "chats_file": "chats.sqlite",  # in log_dir: the saved chats (chatbot/chats.py)
+    "title_chars": 40,             # a chat's title from its first message is cut to this length [estimate]
+    "rename_chars": 80,            # the same for a title given by the user [estimate]
+    "secret_chars": 8,             # a value of .env from this length on is never saved in a chat; shorter ones ("1") are
+                                   # no keys or addresses [estimate]
     "log_result_chars": 500,       # a tool result is cut to this length in the log [estimate]
     "error_chars": 2000,           # a raw AI error in the page's Details is cut to this length [estimate]
-    # Keyword commands (no key, or the model call failed): status, map, check, focus [point], hold <T> [s], stop
+    # Keyword commands (no key, or the model call failed): status, map, check, focus [point], hold <T> [s], stop, target <T>,
+    # mode <off / pid / pid kalman>, kp / ki / kd <value>
     "keyword_focus_point": REAL_AGENT_RUN["focus_point"],   # focus without a point [source: REAL_AGENT_RUN]
     "keyword_hold_s": 600,         # s, "hold 20" without a duration [estimate]
 }

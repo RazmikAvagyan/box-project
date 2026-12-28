@@ -102,14 +102,15 @@ def _interrupt(signum, frame) -> None:
 def run_hold(lab: SafeLab, controller: Controller, target: float, duration_s: float,
              period_s: float = SETTINGS["period_s"], timeout_s: float | None = None, out_dir: str | Path | None = None,
              lab_name: str = "lab", install_signals: bool = True, stop=None, wait_slice_s: float = SETTINGS["stop_slice_s"],
-             progress: dict | None = None) -> dict:
+             progress: dict | None = None, set_target: bool = True) -> dict:
     """Hold the box at target for duration_s with the controller (see the module docstring). Returns {"csv", "steps",
     "stopped_by": "completed" / "ctrl_c" (also SIGTERM / SIGHUP) / "stopped" (stop set) / "refused: ...", "cancelled":
     the closing set_duty(-1) went through}. Any other exception is raised again after the cancel.
     install_signals: SIGTERM / SIGHUP handlers for the run (main thread only; the old ones are restored at the end);
     False for a run in another thread. stop: a threading.Event, checked every step and between wait slices of
     wait_slice_s (None: one wait of period_s per step). progress: a dict filled while the run goes on (the result
-    keys plus elapsed_s, last_raw, last_filtered, last_duty) and returned as the result."""
+    keys plus elapsed_s, last_raw, last_filtered, last_duty) and returned as the result. set_target False: the caller has
+    already set the box target."""
     timeout_s = SETTINGS["timeout_periods"] * period_s if timeout_s is None else timeout_s
     path = csv_path(out_dir or SETTINGS["out_dir"], lab_name, controller)
     result = {"csv": path, "steps": 0, "stopped_by": "completed", "cancelled": False}
@@ -125,7 +126,8 @@ def run_hold(lab: SafeLab, controller: Controller, target: float, duration_s: fl
             sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
             if sig is not None}
         try:
-            lab.set_target(target)
+            if set_target:
+                lab.set_target(target)
             start = lab.clock
             end = start + duration_s
             while lab.clock < end and not stopped():
@@ -182,9 +184,11 @@ def main(argv: list[str] | None = None, ask=input) -> int:
             print("not started: the box is read-only (set BOX_WRITE=1 in .env to write)")
             return 1
         from real_lab import device_lock
-        from real_lab.lab import RealLab
+        from real_lab.lab import OFF_AT_START, RealLab
         device_lock.start()                      # until the process ends; exit code 1 if another program has the devices
         lab = RealLab(None, "cooler_controller")
+        if lab.read_status()["mode"] == "off":       # this controller cools by itself, the box's own control is its fallback
+            print(f"note: {OFF_AT_START} after this hold or if this program stops")
         if ask("Start writing to the box? [y/N] ").strip().lower() != "y":
             print("not started")
             return 1
