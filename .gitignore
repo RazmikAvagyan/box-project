@@ -13,3 +13,4 @@ results/export/
 .env
 .env.example
 results/hardware_test_fake/
+results/analysis/warm_2026-12-28/*.pkl

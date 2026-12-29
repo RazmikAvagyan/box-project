@@ -243,7 +243,8 @@ PLOTS = {
     # The PID most plots use: a key of PID_TUNING ("refined" = 3000/0.36, "first_search" = 800/0.5). Plots that
     # compare PIDs show it next to THERMOSTAT's PID (200/4, the real box today). THERMOSTAT itself is not changed.
     "main_pid": "refined",
-    "pid_notes": {"real": "real box today", "refined": "tuned in simulation", "first_search": "first search, real test 3"},
+    "pid_notes": {"real": "real box today", "refined": "tuned in simulation", "first_search": "first search, real test 3",
+                  "ml_search": "machine learning search, simulation only"},
     "moving_average_s": 300,       # s, focus plots: the main line is this moving average [estimate: 5 min]
     "scenario_range_C": (19.5, 24.8),   # C, scenario temperature plot: fixed range that shows box, target and room [estimate]
     "scenario_message_y_C": 24.6,  # C, scenario plot: the Temperature agent's messages are marked at this height [estimate]
@@ -481,13 +482,13 @@ REAL_DRIFT = {
     "sim_tau_field_min": 10.0,     # min, field tau of the ratio check in the self-test [estimate]
     "match_rel_tol": 1e-3,         # bisection on log tau_field stops at this relative width [estimate]
     "plot_zoom_min": 12.0,         # min, right panel of the figure [source: task]
-    # analysis/drift_vs_slm_warming.py: drift against the SLM warming rate (60 min run REAL_WARM drift_npz)
+    # analysis/drift_vs_slm_warming.py: drift against the SLM warming rate (60 min run REAL_WARM_OLD drift_npz)
     "warming_plot_window_min": 15.0,   # min, plot: lag curves in windows of this length [source: task]
     "warming_plot_max_lag_min": 15.0,  # min, plot: lags up to this (at most the window) [source: task]
     "warming_table_window_min": 20.0,  # min, table: tau_I and SLM rate per window of this length [source: task]
-    "warming_table_max_lag_min": 10.0, # min, table: lags fitted [source: REAL_WARM max_lag_min]
-    "warming_eta_run": "rules 2 Dec 14:45",   # agent run (REAL_WARM agent_runs key) with the single long map [source: task]
-    "warming_eta_map": 1,          # its map index (map 0 lasted 150 s and is left out) [source: REAL_WARM skip_maps]
+    "warming_table_max_lag_min": 10.0, # min, table: lags fitted [source: REAL_WARM_OLD max_lag_min]
+    "warming_eta_run": "rules 2 Dec 14:45",   # agent run (REAL_WARM_OLD agent_runs key) with the single long map [source: task]
+    "warming_eta_map": 1,          # its map index (map 0 lasted 150 s and is left out) [source: REAL_WARM_OLD skip_maps]
     "plot_dpi": 200,               # thesis size [estimate]
     # Found numbers (a record; the script computes them again and does not read them). OPTICS time_drift_tau_min stays None.
     "tau_I_pooled_min": 6.39,      # min, intensity decay, pooled fit of all four runs [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
@@ -499,7 +500,8 @@ REAL_DRIFT = {
                                    # sudden drops (> 3 x median |step|) in the first 10 min; sizes 0.047 and 0.148 .. 0.179 (box open) [source: real runs 2026-11-27 and 2026-12-02, analysis/real_drift_fit.py]
 }
 
-REAL_WARM = {
+REAL_WARM_OLD = {
+    # The warm values until 2026-12-28, unchanged: warm_lab(values="old") and the old warm analyses and plots use them.
     # The warmed-up SLM state (SLM about 28-29 C, laser on, box closed); the cold start is not modelled.
     # analysis/real_warm.py: the drift estimated from the real runs (read only).
     "data_dir": "results/from_lab_2026-12-02",
@@ -567,6 +569,119 @@ REAL_WARM = {
     "ref_seeds": list(range(10)),  # [source: REAL_DRIFT sim_seeds]
     "ref_duration_s": 3600,        # s, as the 60 min drift run of 2026-12-02 [source: REAL_DRIFT sim_duration_min]
     "ref_dt_s": 10,                # s, one photo this often [source: DRIFT_RUN interval_s]
+}
+
+CORRELATION_RUNS = {
+    # analysis/correlation_runs.py: the correlation runs of 2026-12-25, box closed / half open / open (read only)
+    "day": "25 December 2026",
+    "data_dir": "results/from_lab_2026-12-25/real_box/stability",
+    "runs": {"closed": "2026-12-25_16-21-21.npz", "half open": "2026-12-25_16-57-39.npz",
+             "open": "2026-12-25_17-31-21.npz"},   # [source: results/from_lab_2026-12-25/RUNS.txt]
+    "warm_up": "2026-12-25_15-37-31.npz",   # 89 min, box closed: only an extra check of the SLM comparison
+    "out_dir": "results/analysis/correlation_runs",
+    "skip_s": 300,                 # s, "without the first 5 minutes" [source: task]
+    "levels": [0.8, 0.5],          # correlation levels whose time is given [source: task]
+    "spread_pct": [10, 90],        # %, spread over the start photos
+    "min_pairs": 30,               # a lag needs this many photo pairs [estimate]
+    "block_min_pairs": 15,         # the same inside one block of 50 photos [estimate]
+    "weak_lag_s": 900,             # s, half the run: longer lags have few separate pairs, drawn dashed [estimate]
+    "n_blocks": 3,                 # equal blocks after skip_s: 50 photos = 500 s each [source: task]
+    "block_lags_s": [10, 60, 120, 300],     # s, correlation per block at these lags (at most the block)
+    "table_lags_s": [10, 60, 300, 600, 900],   # s, correlation given at these lags
+    "compare_lags_s": [60, 300, 600],   # s, lags of the brightness and temperature comparisons
+    "same_lag_s": 5,               # s, a pair has the lag if it is this close (photos every 10 s)
+    # Fits A exp(-(t / tau)^beta), up to fit_max_lag_s; "simple" (beta = 1) only if both limits hold
+    "fit_max_lag_s": 900,          # s, half the run [estimate]
+    "tau_grid_s": [20, 50000], "tau_grid_n": 2000,   # s, log grid (steps of 0.4 %)
+    "beta_grid": [0.3, 3.0, 0.02],
+    "fit_rms_ok": 0.015,           # largest rms error of a simple exponential [estimate]
+    "fit_A_max": 1.02,             # a start above 1 is impossible; made-up simple decays give up to 1.01 by chance [source: self-test]
+    "beta_simple": [0.85, 1.15],   # the free beta must stay this close to 1 [estimate]
+    "fast_low": 0.9,               # photos 10 s apart below this are counted as a fast change [estimate]
+    "shift_step_px": 0.01,         # channel pixels, resolution of the picture shift
+    "shift_margin_px": 4,          # channel pixels left out at the edges after moving a picture
+    "shift_min_corr": 0.5,         # below this the direct shift to the first photo is not reliable [estimate]
+    "shift_channel": "0",          # deg, main polarization channel [source: HARDWARE polarization_channel]
+    "saturated": 255,              # camera maximum, 8 bit
+    "clip_level": 200,             # test: every photo cut off here, to see if the camera limit matters [estimate]
+    # The runs compared at the same lag and the same SLM change
+    "match_lag_s": 60,             # s, lags in the same cell of this width count as the same [estimate]
+    "slm_step_C": 0.02695,         # C, one step of the SLM temperature sensor (seen in the data)
+    "match_ranges_C": {"all": [0.0, 1.1], "about 0.1 C": [0.07, 0.15], "about 0.2 C": [0.15, 0.25]},   # [source: task]
+    "warm_window_min": 20.0, "warm_max_lag_min": 10.0,   # min, warm-up windows and fitted lags [source: REAL_DRIFT warming_table]
+    "match_min_pairs": 5,          # per cell and run [estimate]
+    "match_min_separate": 3,       # fewer pairs that share no time: "too few" [estimate]
+    "dip_first_photos": 8, "dip_tiles": 6,   # start of the closed run: first photos and 6 x 6 picture areas looked at
+    "dip_one_photo": 0.1,          # one bad photo: the second photo fits the dip photo better by this much [estimate]
+    "pair_lag_s": 300,             # s, plot 02: photos this far apart, against time
+    "plot_dpi": 170,
+}
+
+REAL_WARM = {
+    # The "warm" simulation (agents.core.lab_api.warm_lab; used only when asked for). Chosen on 2026-12-28 from the real runs
+    # of 2 Dec (Gemini, rules) and 24 Dec (rules), checked on 7 Dec (rules), 24 Dec (Gemini) and 25 Dec (photo runs):
+    # analysis/warm_update.py (real data), experiments/warm_update_check.py (simulation). The values before: REAL_WARM_OLD.
+    "draw_seed": 77,               # each run draws its own slm_C_per_1e, log-uniform in the range, rng (draw_seed, seed)
+    # The sample follows the SLM temperature, not time: eta and the map check fall by 1/e for this SLM change (C), warming or
+    # cooling. Middle: 0.434, the common eta fit of the three runs (all maps together; the check gives 0.64). Range: x exp(+-0.20),
+    # the spread of log(C) when the 10 maps are drawn again at random; one long map (2 Dec rules) carries 86 % of the fit, without
+    # that run it is 0.62 [source: warm_update.py common_value; not used: 7 Dec and 24 Dec Gemini, together 0.49]
+    "slm_C_per_1e_range": (0.355, 0.530),
+    "T_step_C": 0.005,             # C, grid of the sample over the SLM temperature (a run changes by 0.2 .. 1 C) [estimate]
+    # SLM temperature: end_C + (start - end_C) exp(-t / tau_min). start_range_C: drawn per run if no start is given
+    "slm": {"closed": {"end_C": 29.40, "tau_min": 44.0, "start_range_C": (27.9, 28.7)},   # [source: the same three runs, rms 0.016 C]
+            # box just opened, the warm SLM cools [source: 25 Dec, one run each, half open and open fitted together: uncertain]
+            "half open": {"end_C": 27.14, "tau_min": 39.0, "start_range_C": (28.0, 29.2)},
+            "open": {"end_C": 27.14, "tau_min": 39.0, "start_range_C": (28.0, 29.2)}},
+    # x slm_C_per_1e. UNCERTAIN, one run per position. 1: opening acts only through the SLM, which cools faster; the photo runs
+    # of 25 Dec give 0.44 (half open) and 0.50 C (open) [source: task; warm_update.py photo_rates]
+    "slow_factor": {"closed": 1.0, "half open": 1.0, "open": 1.0},
+    # Fresh SLM phase error per photo (rad), new for every photo, so it never adds up: the only fast change. Whole loss of
+    # photos 10 s apart, camera noise and slow drift included: closed 0.33 %, half open 3.8 %, open 5.4 % [source:
+    # CORRELATION_RUNS numbers.json, after 5 min; experiments.warm_update_check calibrate]
+    "phase_error": {"closed": 0.0135, "half open": 0.116, "open": 0.162},
+    "sim": {"measure_map_s": 9, "check_map_s": 1,   # s [source: REAL_WARM_OLD lab_map_s, lab_check_s]
+            "background": 0.2, "phase_error_slow": 0.16, "flicker": 0.02},   # camera, unchanged [source: REAL_WARM_OLD sim]
+    # No sudden drops: in the real runs rises of the same size are as frequent, so they are photo noise [source: warm_update.py]
+}
+
+WARM_UPDATE = {
+    # analysis/warm_update.py: the closed-box drift of the warm setup with the runs of 24 December 2026 (read only)
+    "data_root": "results",
+    # run -> (folder, lab database with the exact check times)
+    "runs": {"2 Dec Gemini": ("from_lab_2026-12-02/real_box/agent_runs/real_agent_gemini_2026-12-02_14-12", "from_lab_2026-12-02/lab_state.sqlite"),
+             "2 Dec rules": ("from_lab_2026-12-02/real_box/agent_runs/real_agent_rules_2026-12-02_14-45", "from_lab_2026-12-02/lab_state.sqlite"),
+             "7 Dec rules": ("from_lab_2026-12-02/real_agent_rules_2026-12-07_13-52", "from_lab_2026-12-24/lab_state.sqlite"),
+             "24 Dec rules": ("from_lab_2026-12-24/real_box/agent_runs/real_agent_rules_1h_closed_2026-12-24_16-55", "from_lab_2026-12-24/lab_state.sqlite"),
+             "24 Dec Gemini": ("from_lab_2026-12-24/real_box/agent_runs/real_agent_gemini_1h_closed_2026-12-24_17-56", "from_lab_2026-12-24/lab_state.sqlite")},
+    "old": ["2 Dec Gemini", "2 Dec rules", "7 Dec rules"], "new": ["24 Dec rules", "24 Dec Gemini"],
+    "choose_from": ["2 Dec Gemini", "2 Dec rules", "24 Dec rules"], "check_on": ["7 Dec rules", "24 Dec Gemini"],   # [source: plan]
+    "photo_runs": {"2 Dec 60 min": "from_lab_2026-12-02/real_box/stability/2026-12-02_14-08-57.npz",
+                   "25 Dec warm-up": "from_lab_2026-12-25/real_box/stability/2026-12-25_15-37-31.npz",
+                   "25 Dec closed": "from_lab_2026-12-25/real_box/stability/2026-12-25_16-21-21.npz",
+                   "25 Dec half open": "from_lab_2026-12-25/real_box/stability/2026-12-25_16-57-39.npz",
+                   "25 Dec open": "from_lab_2026-12-25/real_box/stability/2026-12-25_17-31-21.npz"},
+    "photo_skip_s": 300, "photo_max_lag_s": 1200, "photo_min_corr": 0.2,   # s, s, photo pairs used in the fits [estimate]
+    "min_values": 3,               # a map needs this many photos or checks for a decay [estimate]
+    "slm_step_C": 0.02695,         # C, one step of the SLM temperature sensor [source: CORRELATION_RUNS]
+    "smooth_degree": 3,            # polynomial that smooths the SLM readings of one run [estimate]
+    "n_repeats": 200, "seed": 0,   # readings moved at random inside their step
+    "n_draws": 4000,               # maps drawn again at random, for the uncertainty of the common value
+    # experiments/warm_update_check.py: the simulation with REAL_WARM against these runs
+    "sim_seeds": list(range(10)), "workers": 8,   # [source: task: at least 10 seeds], processes [estimate]
+    # Loss of two photos 10 s apart, after 5 min, whole frame, 25 Dec [source: CORRELATION_RUNS numbers.json; task: 3.8 and 5.4 %]
+    "loss_10s": {"closed": 0.0033, "half open": 0.038, "open": 0.054},
+    "calib_phase_error": {"closed": [0.0, 0.015, 0.03, 0.045, 0.06], "half open": [0.10, 0.12, 0.14, 0.16],
+                          "open": [0.13, 0.15, 0.17, 0.19]},   # rad, fresh SLM phase errors tried [estimate]
+    "photo_dt_s": 10, "photo_duration_s": 1800,   # s, as the photo runs of 25 Dec
+    "closed_runs": ["2 Dec 60 min", "25 Dec warm-up", "25 Dec closed"],   # photo_runs with the box closed, plot 05
+    "closed_max_lag_s": 900, "closed_table_lags_s": [300, 600, 900],   # s, plot 05 and its table [source: task]
+    "map_photos": 8,               # focus photos right after a map for eta and its noise [source: REAL_WARM_OLD calib_focus_photos]
+    "age_bin_min": 1.0, "age_bin_values": 5,   # min, plots against the map age; a bin needs this many values [estimate]
+    "fall_photos": 2,              # fall of eta between two maps: mean of the first and of the last photos, less photo noise [estimate]
+    "subset_stride": 6,            # every 6th pixel of one polarization channel: 64 points, as HARDWARE output_stride
+    "need_runs": 4, "both_gain": 0.10,   # rules of the model test, set before it was run [source: plan]
+    "out_dir": "results/analysis/warm_2026-12-28",
 }
 
 LAB_LIMITS = {
@@ -663,8 +778,8 @@ CONTROLLER = {
 MCP = {
     "lab": "sim",                  # "sim" (the simulated lab) or "real" (RealLab, needs BOX_URL in .env)
     "role": "operator",            # the SafeLab role of the MCP client (agents/core/safe_lab.py PERMISSIONS)
-    "pid": "real",                 # the simulated lab's PID: "real" (PID 200/4) or a PID_TUNING name, e.g. "refined"
-                                   # (3000/0.36); ignored for the real lab
+    "pid": "ml_search",            # the simulated lab's PID, also in the chatbot: a PID_TUNING name ("ml_search" = 1760/0.58)
+                                   # or "real" (PID 200/4); ignored for the real lab, which keeps its own values
     "max_wait_s": 600,             # s, longest wait one tool call may ask for [estimate]
     "seed": 0,                     # seed of the simulated lab
     "run_name": "mcp_server",      # the server's run in the lab database (its actions and notes)
@@ -735,7 +850,7 @@ CHATBOT = {
     "hidden_tools": ["set_control"],   # MCP tools that the chat does not offer: set_mode does the same, said more clearly
     "sim_human_mode": "suggest",   # simulated lab: "suggest" (changing actions wait) or "off"; the real lab is always "suggest"
     "sim_seed": 0,                 # warm_lab seed
-    "sim_variant": "closed",       # warm_lab variant ("closed" or "open")
+    "sim_variant": "closed",       # warm_lab variant ("closed", "half open" or "open")
     "run_name": "chatbot",         # the chatbot's run in the lab database, simulated lab
     "real_run_name": "chatbot_real",   # the same for the real lab, so their data are never under one name
     # The switch to the real lab looks for these names (regular expressions) in Windows' list of connected devices
@@ -808,6 +923,10 @@ PID_TUNING = {
     # "What if" PID for the agents.map_agent.loop self-test only; THERMOSTAT keeps the gains the real box runs today.
     "refined": (3000.0, 0.36, 40.0),   # [source: results/real_box/pid_tuning/results.csv, row "refined"]
     "first_search": (800.0, 0.5, 40.0),   # best of the first grid search, run on the real box in test 3 [source: PID_TUNING compare, real box test 2026-11-18]
+    # Default of the simulated lab (MCP pid), never tested on the real box [source: search of 100,275 combinations, Bayesian
+    # optimization and a neural network, 2026-12-28, simulation only, on a copy of the box model with a cooling delay fitted
+    # to the real tests of 2026-11-18]
+    "ml_search": (1760.0, 0.58, 40.0),
     # Hold cases, each duration_s after warmup_s at 20 C: (name, room C) [source: real box test 2026-11-18, 20 C hold; estimate: warm room 20.8 + 3]
     "holds": [("a", 21.1), ("b", 23.8)],
     "target": TARGET_C,                # C

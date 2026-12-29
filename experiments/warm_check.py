@@ -1,9 +1,10 @@
 """
-warm_check.py - does the "warm" simulation (agents.core.lab_api.warm_lab, REAL_WARM) behave like the real setup?
+warm_check.py - does the "warm" simulation (agents.core.lab_api.warm_lab, REAL_WARM_OLD) behave like the real setup?
+This script and its plots use the values until 2026-12-28 (REAL_WARM_OLD); the new ones: experiments/warm_update_check.py.
 
 calibrate: one fresh map per seed without drift, for every slow x fresh SLM phase error x flicker of the grid: the check
     right after the map, eta at focus point 27, its photo-to-photo noise and the 10 s reference correlation, against
-    the real verify check and post-map eta (REAL_WARM verify_check_median, eta_peak_median) and calib_targets. The
+    the real verify check and post-map eta (REAL_WARM_OLD verify_check_median, eta_peak_median) and calib_targets. The
     slow error (fixed per SLM square and gray level) sets the check with nothing fresh; the fresh error sets the
     reference correlation; the flicker (each photo's brightness) sets most of the eta noise, eta being the ratio of
     two photos. The background (light the SLM does not control) lowers eta, leaves Pearson correlations unchanged.
@@ -46,7 +47,7 @@ from agents.map_agent.safety import SafetyCheck
 from agents.map_agent.watchdog import Watchdog
 from analysis import plots, real_drift_fit, real_warm
 from analysis.drift_runs import load_run
-from config import MAIN, REAL_AGENT_RUN, REAL_DRIFT, REAL_WARM as SETTINGS
+from config import MAIN, REAL_AGENT_RUN, REAL_DRIFT, REAL_WARM_OLD as SETTINGS
 from optics_simulation import lab as optics_lab
 
 
@@ -68,7 +69,7 @@ def fresh_map(args: tuple[float, float, float, int]) -> tuple:
 
 
 def calibrate() -> dict:
-    """The grid of slow x fresh SLM phase error x flicker (background as in REAL_WARM sim): mean check, eta, eta photo
+    """The grid of slow x fresh SLM phase error x flicker (background as in REAL_WARM_OLD sim): mean check, eta, eta photo
     noise and 10 s reference correlation per point; the best point by the summed squared error to the targets, each in
     units of its scale (check and eta: the real map-to-map spread; noise and reference: calib_scales). Returns
     {"table", "best"}."""
@@ -97,14 +98,16 @@ def calibrate() -> dict:
     return {"table": table, "best": best}
 
 
-def run_agent(args: tuple[int, str, float]) -> dict:
-    """(seed, variant, duration_s): the Map agent (rules brain, REAL_AGENT_RUN settings) on warm_lab; the step rows
-    as in the real steps.csv (t_s, eta, last_check, map_age_s, slm_C (NaN), is_map) and the drawn tau (min)."""
-    seed, variant, duration_s = args
+def run_agent(args: tuple) -> dict:
+    """(seed, variant, duration_s, values = "old", slm_start_C = None): the Map agent (rules brain, REAL_AGENT_RUN settings)
+    on warm_lab(values, slm_start_C); the step rows as in the real steps.csv (t_s, eta, last_check, map_age_s, slm_C (NaN
+    with the old values), is_map), the lab database's rows of maps and checks (t_s, kind, correlation), the drawn drift:
+    tau (min) and jumps with the old values, slm_C_per_1e (C) with the new ones."""
+    seed, variant, duration_s, values, start_C = (*args, "old", None)[:5] if len(args) == 3 else args
     s = REAL_AGENT_RUN
     with tempfile.TemporaryDirectory() as folder:
         state = LabState(str(Path(folder) / "lab.sqlite"))
-        lab = warm_lab(seed, variant, state=state, run_name=f"warm_{variant}_{seed}")
+        lab = warm_lab(seed, variant, values, start_C, state=state, run_name=f"warm_{variant}_{seed}")
         task = MapTask(lab, state, "rules", s["switches"], Human(s["human_mode"]), None, s["check_every_s"],
                        s["focus_point"])
         lab.actor = task.name
@@ -128,13 +131,16 @@ def run_agent(args: tuple[int, str, float]) -> dict:
             else:
                 task.record()
             status = lab.get_status()
-            rows.append((task.step["t_step"], task.step["eta"], status["last_check"], status["map_age_s"], measured))
+            rows.append((task.step["t_step"], task.step["eta"], status["last_check"], status["map_age_s"], measured,
+                         lab.slm_temperature()))
+        checks = state.query("SELECT t_s, kind, correlation FROM maps WHERE run_id = ? ORDER BY t_s", (lab.run_id,))
         state.close()
-    t, eta, check, age, is_map = zip(*rows)
+    t, eta, check, age, is_map, slm_C = zip(*rows)
     num = lambda v: np.array([np.nan if x is None else x for x in v], dtype=float)
     return {"seed": seed, "variant": variant, "tau_field_min": lab.drift_tau_min, "jumps": len(lab.sample.jump_times_s),
+            "slm_C_per_1e": getattr(lab, "slm_C_per_1e", None), "checks": [tuple(row.values()) for row in checks],
             "steps": {"t_s": num(t), "eta": num(eta), "last_check": num(check), "map_age_s": num(age),
-                      "slm_C": np.full(len(t), np.nan), "is_map": np.array(is_map)}}
+                      "slm_C": num(slm_C), "is_map": np.array(is_map)}}
 
 
 def stats(steps: dict[str, np.ndarray], until_s: float) -> dict:
@@ -292,7 +298,7 @@ def reference_test(args: tuple[int, str, float]) -> tuple[np.ndarray, np.ndarray
     the experiment reads the photo directly as real_drift_fit.simulate does). Returns t_s (n,), the Pearson
     correlation (n,) of the M camera points to the first photo, and the run's tau_field (min)."""
     seed, variant, duration_s = args
-    lab = warm_lab(seed, variant)
+    lab = warm_lab(seed, variant, values="old")
     E_in = optics_lab.make_slm_patterns(1, MAIN["N"], np.random.default_rng(MAIN["test_seed"] + seed))   # (1, N)
     t_s = np.arange(0.0, duration_s + 1e-9, SETTINGS["ref_dt_s"])
     photos = np.empty((len(t_s), MAIN["M"]))

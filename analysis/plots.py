@@ -1176,6 +1176,190 @@ def plot_lagged_correlation(lags_s: np.ndarray, curves: dict[str, np.ndarray], p
     return _save(fig, path, dpi)
 
 
+RUN_COLORS = ("#257de0", "#f47230", "#00b894")   # three runs, told apart also with colour blindness
+REAL_COLOR, SIM_COLOR = "#257de0", "#f47230"       # the warm simulation against the real runs
+
+
+def plot_lag_curves(runs: dict[str, dict], levels: list[float], weak_s: float, path: str | Path, title: str,
+                    dpi: int = 150) -> Path:
+    """Correlation against the time lag for several runs in one panel (whole run) and again without the start of the run
+    (label -> {"whole", "late"} -> dict: lags_s, corr, low, high (k,)). Band: spread; dashed: lags above weak_s."""
+    fig, axes = plt.subplots(1, 2, figsize=(1.3 * FIGSIZE[0], 1.1 * FIGSIZE[1]), sharex=True, sharey=True, layout="constrained")
+    fig.suptitle(title, fontsize=13)
+    for ax, key, name in zip(axes, ("whole", "late"), ("whole run", "without the first 5 minutes")):
+        for (label, curves), color in zip(runs.items(), RUN_COLORS):
+            c = curves[key]
+            t, weak = c["lags_s"] / 60.0, c["lags_s"] >= weak_s
+            ax.fill_between(t, c["low"], c["high"], color=color, alpha=0.15, linewidth=0)
+            ax.plot(t[~weak], c["corr"][~weak], color=color, linewidth=2, label=f"box {label}")
+            ax.plot(t[weak], c["corr"][weak], color=color, linewidth=2, linestyle=(0, (3, 1.5)))
+        for level in levels:
+            ax.axhline(level, color="0.45", linewidth=1.0, linestyle=":")
+        ax.set_title(name, fontsize=12)
+        ax.set_xlabel("time between the two photos (min)")
+        ax.grid(alpha=GRID_ALPHA)
+    axes[0].set_ylabel("correlation")
+    axes[0].set_ylim(-0.05, 1.03)
+    axes[0].set_xlim(0, None)
+    handles = axes[0].get_legend_handles_labels()[0] + [
+        plt.Line2D([], [], color="0.3", linewidth=2, linestyle=(0, (3, 1.5)), label=f"over {weak_s / 60:g} min: few separate pairs"),
+        plt.Line2D([], [], color="0.45", linewidth=1.0, linestyle=":", label="levels " + " and ".join(f"{v:g}" for v in levels))]
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), fontsize=11, frameon=False)
+    return _save(fig, path, dpi)
+
+
+def _band_line(ax: plt.Axes, x: np.ndarray, values: dict[str, np.ndarray], color: str, name: str) -> None:
+    """Median as a line and 10 - 90 % as a light band in one color, each (k,) over x (k,)."""
+    ax.fill_between(x, values["p10"], values["p90"], color=color, alpha=0.2, linewidth=0, label=f"{name}: 10-90 %")
+    ax.plot(x, values["median"], color=color, linewidth=2.5, label=f"{name}: median")
+
+
+def _large_text(fig: plt.Figure, title: str, axes: list, legend: list | None = None) -> None:
+    """Title, axis text and a one-line legend below the panels in sizes that stay readable in a document."""
+    fig.suptitle(title, fontsize=17)
+    for ax in axes:
+        ax.tick_params(labelsize=13)
+        ax.xaxis.label.set_size(14)
+        ax.yaxis.label.set_size(14)
+        ax.title.set_size(14)
+        ax.grid(alpha=GRID_ALPHA)
+    if legend is not None:
+        fig.legend(handles=legend, loc="outside lower center", ncols=len(legend), fontsize=13, frameon=False)
+
+
+def plot_map_age(panels: dict[str, dict], ylabel: str, path: str | Path, title: str, dpi: int = 150) -> Path:
+    """A value against the age of the map (min), one panel per real run, at most three in a row, the same value axis: real (one
+    (age, value) pair of arrays per map) over the simulated band of this run (sim: x, median, p10, p90 (k,))."""
+    columns = min(3, len(panels))
+    rows = -(-len(panels) // columns)
+    fig, axes = plt.subplots(rows, columns, figsize=(1.3 * FIGSIZE[0], (0.35 + 0.95 * rows) * FIGSIZE[1]), sharey=True, layout="constrained",
+                             squeeze=False)
+    for ax, (name, p) in zip(axes.ravel(), panels.items()):
+        _band_line(ax, p["sim"]["x"], p["sim"], SIM_COLOR, "simulation")
+        for k, (age, value) in enumerate(p["real"]):
+            ax.plot(age, value, color=REAL_COLOR, linewidth=1.3, label="real, one line per map" if k == 0 else None)
+        ax.set_title(name)
+        ax.set_xlabel("time since the map (min)")
+        ax.set_xlim(0, None)
+    for ax in axes[:, 0]:
+        ax.set_ylabel(ylabel)
+    for ax in axes.ravel()[len(panels):]:
+        ax.axis("off")
+    handles = axes[0, 0].get_legend_handles_labels()[0]
+    _large_text(fig, title, list(axes.ravel()[:len(panels)]), [handles[2], handles[1], handles[0]])
+    return _save(fig, path, dpi)
+
+
+def plot_lag_real_vs_sim(runs: dict[str, dict], path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Correlation of two photos against the time between them, one panel per run (panel title -> lags_s (k,) and "real", "new":
+    median, p10, p90 (k,)). Bands: real over the choices of camera points, simulated over the seeds."""
+    fig, axes = plt.subplots(1, len(runs), figsize=(1.3 * FIGSIZE[0], 1.25 * FIGSIZE[1]), sharex=True, sharey=True, layout="constrained")
+    for ax, (name, c) in zip(axes, runs.items()):
+        _band_line(ax, c["lags_s"] / 60.0, c["new"], SIM_COLOR, "simulation")
+        _band_line(ax, c["lags_s"] / 60.0, c["real"], REAL_COLOR, "real")
+        ax.set_title(name)
+        ax.set_xlabel("time between photos (min)")
+    axes[0].set_ylabel("correlation")
+    axes[0].set_xlim(0, None)
+    axes[0].xaxis.set_major_locator(plt.MultipleLocator(5))
+    handles = axes[0].get_legend_handles_labels()[0]
+    _large_text(fig, title, list(axes), [handles[3], handles[2], handles[1], handles[0]])
+    return _save(fig, path, dpi)
+
+
+def plot_eta_hour(panels: dict[str, dict], path: str | Path, title: str, note: str, dpi: int = 150) -> Path:
+    """eta over a run, one row per real run (panel title -> "real" and "sim": t_s, eta (n,), maps_s (k,)); triangles at the
+    bottom: new maps, real in the lower row. note: small text under the legend."""
+    fig, axes = plt.subplots(len(panels), 1, figsize=(1.2 * FIGSIZE[0], 1.7 * FIGSIZE[1]), sharex=True, sharey=True, layout="constrained")
+    for ax, (name, p) in zip(axes, panels.items()):
+        for key, color, label, height in (("sim", SIM_COLOR, "one simulated run", 0.09), ("real", REAL_COLOR, "real run", 0.03)):
+            ax.plot(p[key]["t_s"] / 60.0, p[key]["eta"], color=color, linewidth=2, label=label)
+            ax.plot(p[key]["maps_s"] / 60.0, np.full(len(p[key]["maps_s"]), height), color=color, marker="^", markersize=9, linestyle="none",
+                    transform=ax.get_xaxis_transform(), clip_on=False, label=f"new map, {'real' if key == 'real' else 'simulated'}")
+        ax.set_title(name)
+        ax.set_ylabel("focus brightness η")
+    low, high = axes[0].get_ylim()
+    axes[0].set_ylim(low - 0.15 * (high - low), high)          # room for the triangles
+    axes[-1].set_xlabel("time since the start of the run (min)")
+    handles = axes[0].get_legend_handles_labels()[0]
+    _large_text(fig, title, list(axes))
+    fig.get_layout_engine().set(rect=(0, 0.11, 1, 0.89))       # room for the legend and the note below it
+    fig.legend(handles=[handles[2], handles[3], handles[0], handles[1]], loc="lower center", bbox_to_anchor=(0.5, 0.055), ncols=4,
+               fontsize=13, frameon=False)
+    fig.text(0.5, 0.01, note, fontsize=12, ha="center", va="bottom")
+    return _save(fig, path, dpi)
+
+
+def plot_closed_runs(panels: dict[str, dict], path: str | Path, title: str, dpi: int = 150) -> Path:
+    """Correlation of two photos against the time between them, the same axes in every panel (panel title -> run label -> lags_s,
+    corr (k,)); a run has the same color in every panel."""
+    colors = ("#4b2e83", "#009e73", "#cc79a7")         # not the blue and orange of real and simulation; clear with colour blindness
+    fig, axes = plt.subplots(1, len(panels), figsize=(1.3 * FIGSIZE[0], 1.35 * FIGSIZE[1]), sharex=True, sharey=True, layout="constrained")
+    for ax, (name, runs) in zip(axes, panels.items()):
+        for (label, c), color in zip(runs.items(), colors):
+            ax.plot(c["lags_s"] / 60.0, c["corr"], color=color, linewidth=3, label=label)
+        ax.set_title(name)
+        ax.set_xlabel("time between photos (min)")
+    axes[0].set_ylabel("correlation")
+    axes[0].set_xlim(0, None)
+    axes[0].set_ylim(0, 1.03)
+    axes[0].xaxis.set_major_locator(plt.MultipleLocator(5))
+    _large_text(fig, title, list(axes))
+    for ax in axes:
+        ax.title.set_size(17)
+        ax.xaxis.label.set_size(16)
+        ax.yaxis.label.set_size(16)
+        ax.tick_params(labelsize=15)
+    fig.legend(handles=axes[0].get_legend_handles_labels()[0], loc="outside lower center", ncols=1, fontsize=15, frameon=False)
+    return _save(fig, path, dpi)
+
+
+def plot_corr_and_temperatures(runs: dict[str, dict], pair_lag_s: float, path: str | Path, title: str, dpi: int = 150) -> Path:
+    """One column per run, the same axes in a row, time in min. Top: correlation to the first photo and of photos
+    pair_lag_s apart (pair_t_s, pair_corr, at the middle of the two). Middle: SLM. Bottom: box air, room probe (main) and
+    built-in room sensor. runs: label -> dict of arrays over t_s."""
+    fig, axes = plt.subplots(3, len(runs), figsize=(1.3 * FIGSIZE[0], 1.7 * FIGSIZE[1]), sharex=True, sharey="row",
+                             layout="constrained", squeeze=False, height_ratios=(1.4, 1, 1))
+    fig.suptitle(title, fontsize=13)
+    for column, (label, run) in zip(axes.T, runs.items()):
+        t, (ax_c, ax_s, ax_r) = run["t_s"] / 60.0, column
+        ax_c.set_title(f"box {label}", fontsize=12)
+        ax_c.plot(t, run["corr"], color="0.5", linewidth=1.5, label="to the first photo (as saved)")
+        ax_c.plot(run["pair_t_s"] / 60.0, run["pair_corr"], color="#6a4ce2", linewidth=2,
+                  label=f"photos {pair_lag_s / 60:g} min apart (at their middle)")
+        ax_s.plot(t, run["slm_C"], color="#ec4647", linewidth=2, label="SLM")
+        for key, name, color, style in (("box_C", "box air", "#257de0", "-"), ("room_probe_C", "room, external probe (main)", "#008a17", "-"),
+                                        ("room_C", "room, sensor in the room box", "#008a17", ":")):
+            ok = np.isfinite(run[key])
+            ax_r.plot(t[ok], run[key][ok], color=color, linewidth=2, linestyle=style, label=name)
+        ax_r.set_xlabel("time in the run (min)")
+        for ax in column:
+            ax.grid(alpha=GRID_ALPHA)
+    axes[0, 0].set_ylim(-0.05, 1.03)
+    for ax, name in zip(axes[:, 0], ("correlation", "SLM (°C)", "air (°C)")):
+        ax.set_ylabel(name)
+    handles = [h for ax in axes[:, 0] for h in ax.get_legend_handles_labels()[0]]
+    fig.legend(handles=handles, loc="outside lower center", ncols=3, fontsize=11, frameon=False)
+    return _save(fig, path, dpi)
+
+
+def plot_neighbour_corr(runs: dict[str, tuple[np.ndarray, np.ndarray]], low: float, path: str | Path, title: str,
+                        dpi: int = 150) -> Path:
+    """Correlation of neighbouring photos over time, one panel per run with the same axes (label -> (t_s, corr), each
+    (n,)), with the median and the count below low (dotted) in the panel title."""
+    fig, axes = plt.subplots(len(runs), 1, figsize=(FIGSIZE[0], 1.5 * FIGSIZE[1]), sharex=True, sharey=True,
+                             layout="constrained", squeeze=False)
+    fig.suptitle(title, fontsize=13)
+    for ax, (label, (t_s, corr)), color in zip(axes[:, 0], runs.items(), RUN_COLORS):
+        ax.plot(t_s / 60.0, corr, color=color, linewidth=1.5, marker=".", markersize=5)
+        ax.axhline(low, color="0.45", linewidth=1.0, linestyle=":")
+        ax.set_title(f"box {label}: median {np.median(corr):.3f}, {np.sum(corr < low)} of {len(corr)} below {low:g}", fontsize=12)
+        ax.set_ylabel("correlation")
+        ax.grid(alpha=GRID_ALPHA)
+    axes[-1, 0].set_xlabel("time in the run (min)")
+    return _save(fig, path, dpi)
+
+
 def plot_hardware_test(rows: dict[str, tuple[np.ndarray, np.ndarray]], path: str | Path, title: str,
                        names: tuple[str, str] = ("reference", "pattern")) -> Path:
     """Hardware test frames, one row per kind (e.g. "raw" (96, 96) and "intensity" (48, 48)): the two frames (names)
@@ -1339,6 +1523,13 @@ if __name__ == "__main__":
             plot_drift_run({"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, -0.1, 5), "slm_C": np.linspace(24, 25, 5),
                             "box_C": np.full(5, 21.5), "room_C": np.array([20.5, np.nan, 20.5, 20.6, 20.6])},
                            {0.5: 2.0, 0.1: None}, out / "drift_run.png", "Drift run"),
+            plot_lag_curves({"a": {k: {"lags_s": np.arange(5.0) * 300, "corr": np.linspace(1, 0.5, 5), "low": np.linspace(1, 0.4, 5),
+                                       "high": np.linspace(1, 0.6, 5)} for k in ("whole", "late")}}, [0.8, 0.5], 900, out / "lag_curves.png", "Lag"),
+            plot_corr_and_temperatures({"a": {"t_s": np.arange(5.0) * 60, "corr": np.linspace(1, 0, 5), "slm_C": np.full(5, 28.0),
+                                              "box_C": np.array([22.0, np.nan, 22, 22, 22]), "room_C": np.full(5, 24.0),
+                                              "room_probe_C": np.full(5, 21.5), "pair_t_s": np.arange(3.0) * 60, "pair_corr": np.full(3, 0.8)}},
+                                       120, out / "corr_temps.png", "Temperatures"),
+            plot_neighbour_corr({"a": (np.arange(5.0) * 10, np.linspace(1, 0.8, 5))}, 0.9, out / "neighbours.png", "Neighbours"),
             plot_hardware_test({"raw": (np.full((96, 96), 20.0), np.random.default_rng(0).uniform(0, 255, (96, 96))),
                                 "intensity": (np.full((48, 48), 20.0), np.random.default_rng(1).uniform(0, 255, (48, 48)))},
                                out / "hardware_test.png", "Hardware test"),

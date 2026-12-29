@@ -208,7 +208,7 @@ def clean(value):
 
 
 # Decimals of the values that the model and the page get; names ending in _s are times, in whole seconds.
-DECIMALS = {**dict.fromkeys(("kalman", "raw", "target", "room", "room_internal", "room_probe", "T", "last_raw", "last_filtered"), 2),
+DECIMALS = {**dict.fromkeys(("kalman", "raw", "target", "room", "room_internal", "room_probe", "T", "last_raw", "last_filtered", "slm_C"), 2),
             **dict.fromkeys(("kp", "ki", "kd"), 6),
             **dict.fromkeys(("check", "last_check", "check_map"), 3), **dict.fromkeys(("eta", "last_eta", "mean_eta"), 1)}
 NUMBER = r"-?\d+\.\d+(?:e[+-]?\d+)?(?!\w|\.\d)"
@@ -589,6 +589,7 @@ def panel(lab: str, status: dict, age_s: float | None, cached: bool, info: dict,
     return [
         {"title": "Temperature", "rows": [row("Box temperature", *temperature),
                                           row("Target", *box(get("target"), 2, " °C")),
+                                          *([row("SLM temperature", num(get("slm_C"), 2, " °C"))] if is_number(get("slm_C")) else []),
                                           row("Cooler duty", *box(get("duty"), 0, " of 1023")),
                                           row("Box's own control", control + (ago if known else ""), old and known or get("mode") == "off"),
                                           row("Kp, Ki, Kd", ", ".join(num(get(k)) for k in GAINS) + ago if gains else

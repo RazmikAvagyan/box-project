@@ -208,7 +208,8 @@ def build(door: SafeLab, state: LabState, human: Human | None = None, report: st
     async def get_status() -> dict:
         """Lab time (s), Kalman temperature, target, the box's own control (control on/off, mode, kp, ki, kd; null if the
         box does not say), manual cooler power on/off, cooler duty, map age (s), last map check, last
-        focus brightness eta. reading_old true: the box did not answer, its values are old (reading_age_s)."""
+        focus brightness eta. reading_old true: the box did not answer, its values are old (reading_age_s).
+        slm_C (simulated warm lab only): SLM temperature, its change makes the map old."""
         return call("get_status", {}, lambda: reading(door.get_status))
 
     @server.tool()
@@ -454,7 +455,8 @@ if __name__ == "__main__":
     import tempfile
 
     from agents.core.lab_api import Lab, ReadOnlyError, SimLab
-    from config import LAB_LIMITS
+    from box_simulation.thermostat import pid_gains
+    from config import LAB_LIMITS, THERMOSTAT
 
     # No network in the test: every socket connection fails loudly.
     def no_network(*args, **kwargs):
@@ -468,7 +470,9 @@ if __name__ == "__main__":
     state.add_finding(other, {"kind": "time within limit", "text": "The box was within ±0.03 °C for 68 % of the time.",
                               "value": 0.68, "unit": "share", "evidence": {}})
     state.commit()
-    lab = SimLab(seed=0, state=state, run_name=SETTINGS["run_name"])
+    gains = {**THERMOSTAT, **pid_gains(SETTINGS["pid"])}
+    start = {k.lower(): float(gains[k]) for k in ("Kp", "Ki", "Kd")}            # the simulated lab's PID
+    lab = SimLab(seed=0, state=state, run_name=SETTINGS["run_name"], box_settings=pid_gains(SETTINGS["pid"]))
     door = SafeLab(lab, "mcp", "operator")
     tmp = tempfile.TemporaryDirectory()
     report = Path(tmp.name) / "report.md"
@@ -496,6 +500,8 @@ if __name__ == "__main__":
                                 "set_duty", "start_hold", "hold_status", "stop_hold"])
         ok, t = await call("get_temperature")
         ok2, status = await call("get_status")
+        print(f"PID of the simulated lab: {start}")
+        assert {k: status[k] for k in start} == start
         print(f"get_temperature: {t}")
         assert ok and ok2 and {"kalman", "raw", "target", "room"} <= set(t) and status["time_s"] == 0
         ok, waited = await call("wait", {"seconds": 120})
@@ -520,14 +526,14 @@ if __name__ == "__main__":
                 assert not ok and "refused: the control stays off: a person chose" in text
         ok, pid = await call("set_pid", {"kp": 300})
         print(f"set_pid(kp=300): {pid}")
-        assert ok and pid == {"kp": 300.0, "ki": 4.0, "kd": 40.0, "before": {"kp": 200.0, "ki": 4.0, "kd": 40.0}, "confirmed": True}
-        assert (await call("get_status"))[1]["kp"] == 300 and (await call("set_pid", {"kp": 200}))[0]
+        assert ok and pid == {**start, "kp": 300.0, "before": start, "confirmed": True}
+        assert (await call("get_status"))[1]["kp"] == 300 and (await call("set_pid", {"kp": start["kp"]}))[0]
         for name, args, expect in [("set_mode", {"mode": "fast"}, "unknown mode"), ("set_pid", {}, "at least one"),
                                    ("set_pid", {"ki": 11}, "ki 11 outside"), ("set_pid", {"kp": -1}, "kp -1 outside")]:
             ok, text = await call(name, args)
             assert not ok and expect in text, text
-        assert (await call("get_status"))[1]["ki"] == 4, "a refused value changes nothing"
-        plain_read, lab.read_status = lab.read_status, lambda: {**plain_read(), "target": 20.0, "mode": "pid", "kp": 200.0,
+        assert (await call("get_status"))[1]["ki"] == start["ki"], "a refused value changes nothing"
+        plain_read, lab.read_status = lab.read_status, lambda: {**plain_read(), "target": 20.0, "mode": "pid", "kp": start["kp"],
                                                                 "manual": False}
         for name, args in [("set_target", {"T": 19.0}), ("set_mode", {"mode": "off"}), ("set_pid", {"kp": 300}),
                            ("set_duty", {"duty": 300})]:
@@ -541,7 +547,7 @@ if __name__ == "__main__":
         assert not ok and "can't be read" in text
         del lab.read_status
         for name, args in [("set_duty", {"duty": -1}), ("set_mode", {"mode": "pid_kalman"}), ("set_target", {"T": 20.0}),
-                           ("set_pid", {"kp": 200})]:
+                           ("set_pid", {"kp": start["kp"]})]:
             assert (await call(name, args))[1]["confirmed"]
 
         # Refusals come back as clear tool errors, not crashes.

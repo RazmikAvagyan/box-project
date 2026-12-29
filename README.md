@@ -22,6 +22,8 @@ The recovered map is then tested by focusing light through the sample and under 
 - `box_simulation/`
   - `thermostat.py` — the temperature-controlled box: two-node thermal model (box air + walls and contents) with a delayed cooler, fitted to the real box; BME280 sensor with noise and rare spikes, Kalman filter and the real PID (Kp 200, Ki 4, Kd 40 at 20 Hz) (`simulate`). Room 20.8 °C and heat disturbance (0.54 W) from the real test. The real PID swings, so the self-test checks the swing (period, ±0.5 °C, ±`swing_band_C` = 0.4 °C after a step or a cooler failure) and prints the share of time within the thesis limit ±0.03 °C. The step test (back inside ±0.4 °C within 10 min) is asserted for the tuned PID 3000/0.36; the real PID 200/4 needs 22 min and is printed as expected to fail.
 - `analysis/plots.py` — plotting functions only; each saves a PNG.
+- `analysis/correlation_runs.py` — the correlation runs of 25 December 2026 with the box closed, half open and open: correlation against the time between two photos (all photo pairs, not only the first photo), decay fits with errors from separate time blocks, fast changes, picture shift, brightness, temperatures; writes results/analysis/correlation_runs/ (numbers.json, summary.md, three plots). See "Correlation with the box closed, half open and open".
+- `analysis/warm_update.py` — the closed-box drift of the real agent runs of December 2026: decay of the focus and of the map check per run, and the test if the drift follows time or the SLM temperature. See "The warm simulation".
 - `analysis/fit_real_box.py` — fits the box model to the real box test of 2026-11-18 (rest, full cooling, warm-up; the PID hold is the check), measures the sensor noise, estimates the heat disturbance from the rest-phase residual and compares the real and simulated PID swing; writes results/real_box/fit/.
 - `experiments/`
   - `main.py` — one full simulated experiment (fake lab → GGS → checks → plots and data, settings in `SETTINGS`).
@@ -123,6 +125,10 @@ Real box (the Mac must be on the lab Wi-Fi; set `BOX_URL` and `ROOM_URL` in `.en
     python -m real_lab.focus_test           # lab PC: maps and unclipped focus for several grids and L (optics only, box untouched)
     python -m real_lab.focus_test --long --phase-scale 0.95   # also grid 8 with L = 24 N, and grid 4 with the SLM phase x0.95
     python -m real_lab.plot_test results/real_box/test_<date>_<time>.csv  # saves the .png next to the CSV
+    python -m analysis.correlation_runs                                   # box closed / half open / open, writes results/analysis/correlation_runs/
+    python -m analysis.correlation_runs --test                            # self-test on made-up photos
+    python -m analysis.warm_update                                        # real closed-box drift, writes results/analysis/warm_2026-12-28/
+    python -m experiments.warm_update_check all                           # the warm simulation against the real runs (several minutes)
     python -m analysis.fit_real_box                                       # fit the box model to the real test, writes results/real_box/fit/
 
 ## The lab interface, permissions and the human
@@ -207,8 +213,12 @@ drifting fake sample, a read-only stand-in box and room on 127.0.0.1, no network
 official Python MCP SDK (`mcp`, its `MCPServer`, called FastMCP before SDK 2.x; stdio transport). The client can then
 read and run the lab in plain language. One lab lives as long as the server: `MCP["lab"]` = `"sim"` (the simulated
 lab, default; its time moves only with the actions and `wait`) or `"real"` (`RealLab`, needs `BOX_URL` in `.env`).
-The simulated lab runs the PID `MCP["pid"]`: `"real"` (default, PID 200/4 as on the real box) or a `PID_TUNING` name
-such as `"refined"` (PID 3000/0.36); the real lab ignores it.
+The simulated lab, also the chatbot's, runs the PID `MCP["pid"]`: a `PID_TUNING` name (default `"ml_search"`, PID 1760/0.58/40)
+or `"real"` (PID 200/4/40, the values of the real box). The real lab ignores it and keeps its own values (`THERMOSTAT`).
+200/4/40 and 800/0.5/40 were tested on the real box; 1760/0.58/40 only in simulation (28 December 2026: search of 100,275
+combinations, Bayesian optimization and a neural network, on a copy of the box model with a cooling delay fitted to the real tests
+of 18 November). The box model in this project has no such delay yet, only a slow rise of the cooling (`tau_cooler`); in the real
+tests the cooling starts about 15 to 20 s late. So a good result of 1760/0.58/40 here does not show that it is good on the real box.
 
 - **Lab tools:** `get_temperature`, `get_status`, `get_log(last_n)`, `wait(seconds)` (at most `MCP["max_wait_s"]`,
   600 s), `set_target(T)`, `set_control(on)`, `set_mode(mode)`, `set_pid(kp, ki, kd)` (give only the values to change), `measure_map`,
@@ -379,6 +389,53 @@ vs. 0.221 % with PID 200/4, 0.056 vs. 1.800 % with PID 800/0.5 and 0.147 vs. 4.9
 Kalman filter does not remove it.
 
 ![Kalman filter: same temperature, much calmer cooler](results/thermostat/03_pid_hold_20C_with_vs_without_kalman.png)
+
+### Correlation with the box closed, half open and open
+
+Three runs of 30 minutes on 25 December 2026 (`python -m analysis.correlation_runs`, a photo every 10 s with the same SLM image).
+The correlation is averaged over all photo pairs with the same time between them, so it does not depend on the first photo:
+
+| | closed | half open | open |
+|---|---|---|---|
+| photos 10 s apart (median) | 0.997 | 0.970 | 0.960 |
+| photos 5 min apart, three blocks of 500 s after the first 5 min | 0.906 ± 0.011 | 0.637 ± 0.040 | 0.853 ± 0.068 |
+| falls below 0.8 (whole run) | 8.1 min | 2.0 min | 6.6 min |
+| falls below 0.5 (whole run) | 23.8 min | 6.7 min | 19.9 min |
+
+An open or half open box gives fast changes that come and go (likely moving air). The slow drift was fastest in the half open run, but
+this does not prove that half open is worse: there is one run per position, one after another, and the SLM cooled fastest
+in that run. Closed and open can't be told apart in the slow drift. The picture does not move sideways. The dip at the
+start of the closed run is no bad photo: the pattern moved away for about 110 s and came back the same way. All numbers and the
+limits: results/analysis/correlation_runs/summary.md.
+
+### The warm simulation
+
+`warm_lab` (`agents/core/lab_api.py`, also the chatbot's simulated lab) imitates the real warmed-up setup. Since 28 December 2026 its sample
+follows the SLM temperature that the lab shows, not time: focus and map check fall to 1/e (37 %) for a change of 0.36 to 0.53 °C, warming or
+cooling (middle 0.43 °C: the common focus value of three real runs, all maps together; every run draws its own value).
+The box can be closed, half open or open; an open box also adds an error that is new for every photo. The settings are `REAL_WARM` in `config.py`; the values before are `REAL_WARM_OLD` (`warm_lab(values="old")`, `experiments/warm_check.py`).
+
+- Five real runs: the SLM temperature predicts a left-out run better than time in 4 of 5 runs (mean error of the focus 0.047 against 0.099).
+  This needs the smoothed SLM readings; with the raw readings (steps of 0.027 °C) it is 3 of 5.
+- Agrees with the real runs: photos 10 s apart, focus and check after a new map, decay time of the focus in the two runs kept for checking.
+- Correlation of two photos 10 min apart, whole runs, simulated with its own SLM curve, real / simulated: closed 0.74 / 0.88, half open 0.38 / 0.40, open 0.73 / 0.70.
+- The three photo runs with the box closed, each simulated with its own measured SLM temperature (no fit, mean of 10 seeds, first 5 minutes
+  left out; `05_closed_runs.png`): after 10 min real / simulated 0.27 / 0.28 (2 December), 0.55 / 0.61 (25 December, warm-up) and
+  0.73 / 0.83 (25 December, closed). The order is right and the strongly warming run fits, but the two runs of 25 December drift faster
+  than the simulation, most of all the last one, in which the SLM changes least.
+
+Known limits (for exact numbers the real runs count, not the simulation):
+
+- The closed run of 25 December drifts faster than the simulation: it needed only 0.21 °C to fall to 1/e. This run and the closed Gemini run
+  of 24 December (0.47 °C) drift at very different speeds, so one common value can't fit both; a closed run with a steady SLM is needed.
+- The 0.43 °C depends mostly on one long map (2 December, rules: 86 % of the fit); without that run it is 0.62 °C. The map check of the
+  three runs used to choose needs 0.64 °C; in the two runs kept for checking it is 0.46 °C.
+- The real check first stays flat and then falls faster and faster, the simulated one falls fastest right after a map. So the simulated
+  agent measures too many maps when the SLM warms quickly.
+- Half open and open have only one run each. They have no extra drift factor, the SLM there only cools faster; their map quality has no
+  real map to compare with.
+
+Plots and numbers: results/analysis/warm_2026-12-28/ (`python -m experiments.warm_update_check all`).
 
 ### The Scientist's report
 

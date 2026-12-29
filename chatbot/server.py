@@ -82,7 +82,7 @@ from chatbot.labs import Labs
 from chatbot.laser import ASKED, HOW, NO_LASER, REMINDER, USE_CARD, LaserControl, command, no_port, open_port, short_waits
 from chatbot.models import PROVIDERS, TEST_PROMPT, Models
 from chatbot.wording import clean, rounded
-from config import AI_BRAIN, CONTROLLER, DEVICE_LOCK, MCP, REAL_BOX, STATE
+from config import AI_BRAIN, CONTROLLER, DEVICE_LOCK, MCP, REAL_BOX, STATE, THERMOSTAT
 from config import CHATBOT as SETTINGS
 from env import load_env
 from mcp_server.server import ROOT, build
@@ -1127,7 +1127,7 @@ def self_test() -> None:
 
     from starlette.testclient import TestClient
 
-    from agents.core.lab_api import warm_lab
+    from box_simulation.thermostat import pid_gains
 
     # Only the stand-in box on 127.0.0.1 may be reached: any other address fails loudly.
     def local_only(real, host_of):
@@ -1161,7 +1161,7 @@ def self_test() -> None:
     model, token = Script(), "test-token"
 
     def bot_for(model):
-        lab = warm_lab(0, "closed", state=state, run_name=SETTINGS["run_name"])
+        lab = Labs(state).make("sim")
         return Chatbot(SafeLab(lab, "chatbot", MCP["role"]), state, "sim", model, "suggest", tmp.name,
                        hold_dir=Path(tmp.name) / "holds")
 
@@ -1232,6 +1232,17 @@ def self_test() -> None:
     status = web.get("/api/status").json()
     print(f"approved: {a['text']} {f['text']} map age {status['status']['map_age_s']} s")
     assert a["state"] == f["state"] == "done" and "n_iter" in a["result"] and "iterations" in a["text"] and status["status"]["map_age_s"] is not None
+
+    # The simulated lab runs the PID MCP pid; set_pid changes it and brings it back.
+    gains = {**THERMOSTAT, **pid_gains(MCP["pid"])}
+    start = [f"{gains[k]:g}" for k in ("Kp", "Ki", "Kd")]
+    shown = lambda: value_of(web.get("/api/status").json(), "Kp, Ki, Kd")["value"]
+    assert shown() == ", ".join(start), shown()
+    for kp in ("300", start[0]):
+        model.answers = [tool("set_pid", kp=float(kp)), reply("I proposed it.")]
+        p = decided(web.post("/api/chat", json={"message": "change Kp"}).json()["tools"][0]["proposal"]["id"])
+        print(f"simulated PID: {p['plan']}: {p['text']}")
+        assert p["state"] == "done" and shown() == ", ".join([kp, *start[1:]]), p
 
     model.answers = [tool("get_temperature")] * (SETTINGS["max_tool_calls"] + 1) + [reply("unused")]
     before = sum(line["tool"] == "get_temperature" for line in log())

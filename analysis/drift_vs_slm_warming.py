@@ -1,7 +1,7 @@
 """
 drift_vs_slm_warming.py - the sample drift is set by how fast the SLM warms, not by the time alone (data read only).
 
-60 min reference-frame run of 2026-12-02 (REAL_WARM drift_npz, a frame every 10 s, SLM 24.1 -> 27.8 C): the
+60 min reference-frame run of 2026-12-02 (REAL_WARM_OLD drift_npz, a frame every 10 s, SLM 24.1 -> 27.8 C): the
 correlation of every frame pair at each lag (analysis.real_warm.lagged_correlation), in consecutive windows. The SLM
 warms more slowly in later windows and the frames decorrelate more slowly. Per warming_table_window_min window: the
 SLM warming rate (C/min, linear fit), tau_I (fit exp(-lag / tau_I), lags up to warming_table_max_lag_min) and
@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from analysis import plots, real_warm
-from config import REAL_DRIFT as SETTINGS, REAL_WARM
+from config import REAL_DRIFT as SETTINGS, REAL_WARM_OLD
 
 
 def load_drift(path: Path) -> dict[str, np.ndarray]:
@@ -52,7 +52,7 @@ def windows(run: dict[str, np.ndarray], length_min: float, max_lag_min: float) -
 
 def single_map(data_dir: Path) -> dict:
     """The warming_eta_map of the warming_eta_run (real_warm.per_map): age_s, eta (n,), eta_peak, T_min, T_se_min."""
-    steps = real_warm.read_steps(data_dir / REAL_WARM["agent_runs"][SETTINGS["warming_eta_run"]] / "steps.csv")
+    steps = real_warm.read_steps(data_dir / REAL_WARM_OLD["agent_runs"][SETTINGS["warming_eta_run"]] / "steps.csv")
     return next(m for m in real_warm.per_map(steps, []) if m["map"] == SETTINGS["warming_eta_map"])
 
 
@@ -81,8 +81,8 @@ def plot(curves: list[dict], m: dict, path: Path) -> Path:
 
 def main() -> dict:
     """Load, print the table and the eta fit, save the plot."""
-    data_dir = Path(REAL_WARM["data_dir"])
-    run = load_drift(data_dir / REAL_WARM["drift_npz"])
+    data_dir = Path(REAL_WARM_OLD["data_dir"])
+    run = load_drift(data_dir / REAL_WARM_OLD["drift_npz"])
     table = windows(run, SETTINGS["warming_table_window_min"], SETTINGS["warming_table_max_lag_min"])
     print_table(table)
     curves = windows(run, SETTINGS["warming_plot_window_min"], SETTINGS["warming_plot_max_lag_min"])
@@ -119,10 +119,10 @@ def self_test() -> None:
     assert taus == sorted(taus), "later windows must decay more slowly"
     curves = windows(run, SETTINGS["warming_plot_window_min"], SETTINGS["warming_plot_max_lag_min"])
     assert len(curves) == 4 and len(curves[0]["corr"]) == 90
-    data_dir = Path(REAL_WARM["data_dir"])
+    data_dir = Path(REAL_WARM_OLD["data_dir"])
     with tempfile.TemporaryDirectory() as folder:
-        if (data_dir / REAL_WARM["drift_npz"]).exists():
-            real = load_drift(data_dir / REAL_WARM["drift_npz"])
+        if (data_dir / REAL_WARM_OLD["drift_npz"]).exists():
+            real = load_drift(data_dir / REAL_WARM_OLD["drift_npz"])
             real_table = windows(real, SETTINGS["warming_table_window_min"], SETTINGS["warming_table_max_lag_min"])
             print("real run:")
             print_table(real_table)

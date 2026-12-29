@@ -30,7 +30,7 @@ import numpy as np
 
 from agents.core.safe_lab import CONTROL_OFF, MODES, ControlOffError, duty_outside, pid_outside
 from box_simulation import thermostat
-from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, REAL_BOX, REAL_WARM, STATE
+from config import BASELINE, DRIFT_TEST, LAB_API, LAB_LIMITS, OPTICS, REAL_BOX, REAL_WARM, REAL_WARM_OLD, STATE
 from optics_simulation import ggs, lab, metrics
 
 SETTINGS = {**DRIFT_TEST, **LAB_API}   # same lab, camera, GGS, box and sample settings as drift_test
@@ -82,6 +82,10 @@ class Lab(ABC):
 
     def truth(self) -> dict | None:
         """{"T_true": true box temperature in C} for plots only; None when nobody knows it (a real lab)."""
+        return None
+
+    def slm_temperature(self) -> float | None:
+        """The SLM temperature in C; None if this lab has none."""
         return None
 
     @abstractmethod
@@ -163,7 +167,8 @@ class SimLab(Lab):
     """The simulated lab behind the Lab interface; every call adds one line to the log."""
 
     def __init__(self, seed: int = 0, state=None, run_name: str = "run", box_settings: dict | None = None,
-                 lab_settings: dict | None = None, sim_settings: dict | None = None, sample_at_start: bool = False):
+                 lab_settings: dict | None = None, sim_settings: dict | None = None, sample_at_start: bool = False,
+                 slm: dict | None = None):
         """Build the lab and the box; seed shifts every seed in SETTINGS (seed=0 gives the drift_test seeds).
 
         state: optional LabState; then a run named run_name is started and every action is recorded.
@@ -174,6 +179,8 @@ class SimLab(Lab):
         sample_at_start: True sets the sample to its state at clock 0 when the clock restarts after the warm-up. False
         (the old behaviour, kept so the existing time-drift results stay the same) leaves the sample of the end of the
         warm-up (warmup_s of time drift later) until the first second passes, so a map at clock 0 sees it.
+        slm: optional {"start_C", "end_C", "tau_min"}: the lab has an SLM temperature (slm_temperature(), get_status "slm_C")
+        that goes from start_C to end_C, and the sample follows it instead of the box temperature. None: as before.
         """
         super().__init__()
         s = self.s = {**SETTINGS, **(sim_settings or {})}
@@ -188,7 +195,9 @@ class SimLab(Lab):
         optics = {**OPTICS, **(lab_settings or {})}
         tau_min = self.drift_tau_min = optics["time_drift_tau_min"]
         jumps = optics.get("time_drift_jump_per_min")
-        self.sample = lab.TemperatureSample(self.X0, OPTICS["T_ref_C"], s["T_c"], OPTICS["T_step_C"], s["y_seed"] + seed,
+        self.slm = slm
+        T_ref = optics["T_ref_C"] if slm is None else slm["start_C"]
+        self.sample = lab.TemperatureSample(self.X0, T_ref, s["T_c"], optics["T_step_C"], s["y_seed"] + seed,
                                             None if tau_min is None else 60.0 * tau_min, optics["time_drift_step_s"],
                                             None if jumps is None else jumps / 60.0, optics.get("time_drift_jump_rad", 0.0))
         self.E_test = lab.make_slm_patterns(s["n_test"], s["N"], np.random.default_rng(s["test_seed"] + seed))
@@ -203,7 +212,7 @@ class SimLab(Lab):
         self._advance(s["warmup_s"])
         self.clock = 0.0                                  # the clock starts after the warm-up
         if sample_at_start:
-            self.fake.X_true = self.sample.at(self.box.T, self.clock)
+            self.fake.X_true = self.sample.at(self._sample_temperature(), self.clock)
 
         self.actor = "operator"
         self.state = state
@@ -216,6 +225,16 @@ class SimLab(Lab):
         self.last_eta = None
         self.log = []
 
+    def slm_temperature(self) -> float | None:
+        """The SLM temperature (C) at the lab clock; None without an SLM temperature."""
+        if self.slm is None:
+            return None
+        return self.slm["end_C"] + (self.slm["start_C"] - self.slm["end_C"]) * math.exp(-self.clock / (60.0 * self.slm["tau_min"]))
+
+    def _sample_temperature(self) -> float:
+        """The temperature (C) the sample follows: the SLM's if the lab has one, else the box's."""
+        return self.box.T if self.slm is None else self.slm_temperature()
+
     def _advance(self, seconds: float) -> None:
         """Step the box forward 1 s at a time; after each second the sample follows the true temperature
         and every world event whose time has come runs once."""
@@ -227,7 +246,7 @@ class SimLab(Lab):
             if self.state is not None and int(self.clock) % STATE["temperature_every_s"] == 0:
                 self.state.add_temperature(self.run_id, self.clock, float(self.box.x), float(self.box.z),
                                            float(self.box.target), int(self.box.duty))
-            self.fake.X_true = self.sample.at(self.box.T, self.clock)
+            self.fake.X_true = self.sample.at(self._sample_temperature(), self.clock)
             for event in [e for e in self.events if e[0] <= self.clock]:
                 self.events.remove(event)
                 event[1]()
@@ -390,6 +409,7 @@ class SimLab(Lab):
             "map_age_s": None if self.map_time is None else self.clock - self.map_time,
             "last_check": self.last_check,
             "last_eta": self.last_eta,
+            **({} if self.slm is None else {"slm_C": self.slm_temperature()}),
         }
         self._log("get_status")
         return status
@@ -402,18 +422,31 @@ class SimLab(Lab):
 LabAPI = SimLab                     # the old name of the simulated lab
 
 
-def warm_lab(seed: int = 0, variant: str = "closed", **kwargs) -> SimLab:
-    """The simulated lab in the real warmed-up SLM state (REAL_WARM): time drift with this run's own tau_field (drawn
-    log-uniform in tau_field_range_min with rng (draw_seed, seed); "open": x box_open_factor), sudden jumps, the
-    calibrated camera and the real lab times. kwargs go to SimLab (state, run_name, box_settings). lab.drift_tau_min
-    is the drawn tau (min)."""
-    w = REAL_WARM
-    lo, hi = np.log(w["tau_field_range_min"])
-    tau = float(np.exp(np.random.default_rng([w["draw_seed"], seed]).uniform(lo, hi)))
-    tau *= {"closed": 1.0, "open": w["box_open_factor"]}[variant]
-    optics = {"time_drift_tau_min": tau, "time_drift_jump_per_min": w["eta_jumps_per_min"],
-              "time_drift_jump_rad": w["jump_rad"]}
-    return SimLab(seed, lab_settings=optics, sim_settings=w["sim"], sample_at_start=True, **kwargs)
+def warm_lab(seed: int = 0, variant: str = "closed", values: str = "new", slm_start_C: float | None = None, **kwargs) -> SimLab:
+    """The simulated lab in the real warmed-up state, box "closed", "half open" or "open" (REAL_WARM). The sample follows
+    the lab's own SLM temperature (slm_temperature(), get_status "slm_C"), warming or cooling, with this run's own
+    lab.slm_C_per_1e (C for a fall of eta and check to 1/e; drawn log-uniform with rng (draw_seed, seed), x slow_factor);
+    the fast changes are a phase error that is new for every photo. slm_start_C: SLM temperature at the start (None: drawn).
+    values "old" (REAL_WARM_OLD, "closed" and "open" only): the time drift until 2026-12-28, its tau (min) is
+    lab.drift_tau_min. kwargs go to SimLab (state, run_name, box_settings)."""
+    if values == "old":
+        w = REAL_WARM_OLD
+        lo, hi = np.log(w["tau_field_range_min"])
+        tau = float(np.exp(np.random.default_rng([w["draw_seed"], seed]).uniform(lo, hi)))
+        tau *= {"closed": 1.0, "open": w["box_open_factor"]}[variant]
+        optics = {"time_drift_tau_min": tau, "time_drift_jump_per_min": w["eta_jumps_per_min"],
+                  "time_drift_jump_rad": w["jump_rad"]}
+        return SimLab(seed, lab_settings=optics, sim_settings=w["sim"], sample_at_start=True, **kwargs)
+    w, rng = REAL_WARM, np.random.default_rng([REAL_WARM["draw_seed"], seed])
+    C = float(np.exp(rng.uniform(*np.log(w["slm_C_per_1e_range"])))) * w["slow_factor"][variant]
+    curve = w["slm"][variant]
+    drawn = float(rng.uniform(*curve["start_range_C"]))
+    slm = {"start_C": drawn if slm_start_C is None else slm_start_C, "end_C": curve["end_C"], "tau_min": curve["tau_min"]}
+    # eta and the check follow |field correlation|^2 = exp(-2 |dT| / T_c), so T_c is twice the change for 1/e.
+    sim = {**w["sim"], "phase_error": w["phase_error"][variant], "T_c": 2.0 * C}
+    made = SimLab(seed, lab_settings={"T_step_C": w["T_step_C"]}, sim_settings=sim, sample_at_start=True, slm=slm, **kwargs)
+    made.slm_C_per_1e = C
+    return made
 
 
 if __name__ == "__main__":
@@ -529,17 +562,34 @@ if __name__ == "__main__":
 
     # The warm setting: only when asked for (the default lab has no time drift, no jumps, no background).
     assert api.drift_tau_min is None and api.sample.jump_rate_per_s is None and api.fake.background == 0.0
-    warm = [warm_lab(seed) for seed in range(3)]
+    warm = [warm_lab(seed, values="old") for seed in range(3)]
     taus = [w.drift_tau_min for w in warm]
-    lo, hi = REAL_WARM["tau_field_range_min"]
-    open_lab = warm_lab(0, "open")
-    print(f"warm_lab: tau_field {', '.join(f'{t:.1f}' for t in taus)} min (range {lo:g} .. {hi:g}); box open "
+    lo, hi = REAL_WARM_OLD["tau_field_range_min"]
+    open_lab = warm_lab(0, "open", values="old")
+    print(f"warm_lab, old values: tau_field {', '.join(f'{t:.1f}' for t in taus)} min (range {lo:g} .. {hi:g}); box open "
           f"{open_lab.drift_tau_min:.1f} min; map {warm[0].s['measure_map_s']} s, background {warm[0].fake.background:g}")
     assert all(lo <= t <= hi for t in taus) and len(set(taus)) == 3
-    assert warm_lab(1).drift_tau_min == taus[1], "the same seed must draw the same tau"
-    assert np.isclose(open_lab.drift_tau_min, taus[0] * REAL_WARM["box_open_factor"])
-    assert warm[0].s["measure_map_s"] == REAL_WARM["sim"]["measure_map_s"] and warm[0].sample.jump_rate_per_s > 0
+    assert warm_lab(1, values="old").drift_tau_min == taus[1], "the same seed must draw the same tau"
+    assert np.isclose(open_lab.drift_tau_min, taus[0] * REAL_WARM_OLD["box_open_factor"])
+    assert warm[0].s["measure_map_s"] == REAL_WARM_OLD["sim"]["measure_map_s"] and warm[0].sample.jump_rate_per_s > 0
     T_ref = OPTICS["T_ref_C"]
     assert np.array_equal(warm[0].sample.at(T_ref + 0.5), warm[0].sample.at(T_ref)), "warm: no box temperature dependence"
     assert np.allclose(warm[0].fake.X_true, warm[0].sample.at(T_ref, 0.0)), "warm: the sample at clock 0 after the warm-up"
+    # The new warm setting: the sample follows the SLM temperature the lab shows, warming or cooling, and nothing else.
+    assert api.slm_temperature() is None and "slm_C" not in api.get_status() and not hasattr(api, "slm_C_per_1e")
+    labs = {name: warm_lab(0, name) for name in REAL_WARM["slm"]}
+    for name, w in labs.items():
+        T0, X0 = w.get_status()["slm_C"], w.fake.X_true.copy()
+        assert T0 == w.slm_temperature() and np.allclose(X0, w.sample.at(T0)), "the sample at the start"
+        w.wait(600)
+        T1 = w.get_status()["slm_C"]
+        field = float(np.mean([abs(lab.column_correlation(X0, w.fake.X_true).mean())]))
+        theory = np.exp(-abs(T1 - T0) / (2 * w.slm_C_per_1e))
+        print(f"warm_lab, box {name}: SLM {T0:.2f} -> {T1:.2f} C in 10 min, eta falls to 1/e per {w.slm_C_per_1e:.2f} C; field "
+              f"correlation {field:.3f} (theory {theory:.3f})")
+        assert (T1 > T0) == (name == "closed") and abs(field - theory) < 0.04 and w.sample.tau_s is None
+        assert np.array_equal(w.fake.X_true, w.sample.at(T1)), "the drift uses the SLM temperature the lab shows"
+    assert np.isclose(labs["open"].slm_C_per_1e, labs["closed"].slm_C_per_1e * REAL_WARM["slow_factor"]["open"])
+    assert warm_lab(0).slm_temperature() == warm_lab(0).slm_temperature() != warm_lab(1).slm_temperature()
+    assert warm_lab(3, slm_start_C=29.2).slm_temperature() == 29.2
     print("lab_api.py self-test passed")

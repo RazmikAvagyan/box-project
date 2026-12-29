@@ -1,7 +1,7 @@
 """
 real_warm.py - the real drift in the warmed-up SLM state (SLM about 28-29 C, laser on, box closed), data read only.
 
-1. Agent runs (REAL_WARM agent_runs, steps.csv; one focus photo every 30 s). Map times: the first map is at
+1. Agent runs (REAL_WARM_OLD agent_runs, steps.csv; one focus photo every 30 s). Map times: the first map is at
    t_s - map_age_s of the first row; a row whose action is measure_map took its photo BEFORE that loop's map, so the
    map is at t_s - map_age_s of the next row. Each photo belongs to the last map before it. Per map:
    log(eta) = log(eta_peak) - t / T by least squares over its photos (t = time since the map), with the standard error
@@ -14,7 +14,7 @@ real_warm.py - the real drift in the warmed-up SLM state (SLM about 28-29 C, las
    averaged per lag), fit exp(-lag / tau_I) up to max_lag_min; frame-to-frame correlation dips (jumps).
 3. Field constant: eta / eta_peak ~ |field corr|^2 and corr_I ~ |field corr|^2, so tau_field ~ 2 T and 2 tau_I.
 
-Writes REAL_WARM out_dir/warm_numbers.json; prints the tables.
+Writes REAL_WARM_OLD out_dir/warm_numbers.json; prints the tables.
 
 python -m analysis.real_warm            # the analysis
 python -m analysis.real_warm --test     # self-test (synthetic steps and frames; real files too if present)
@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from analysis.real_drift_fit import fit_tau
-from config import REAL_WARM as SETTINGS
+from config import REAL_WARM_OLD as SETTINGS
 
 
 def read_steps(path: Path) -> dict[str, np.ndarray]:
@@ -138,7 +138,7 @@ def lab_times(folders: list[Path]) -> dict:
 def lagged_correlation(frames: np.ndarray, t_s: np.ndarray, start_min: float, end_min: float | None = None,
                        max_lag_min: float | None = None) -> dict:
     """Frames (n, h, w) from start_min to end_min (None: the end): correlation per lag (all pairs), the tau_I fit (min)
-    up to max_lag_min (None: REAL_WARM max_lag_min; at most the window), the frame-to-frame correlations, and the
+    up to max_lag_min (None: REAL_WARM_OLD max_lag_min; at most the window), the frame-to-frame correlations, and the
     SLM-independent jump count (dips below 1 - jump_factor x median loss)."""
     sel = (t_s >= 60.0 * start_min) & (t_s < np.inf if end_min is None else t_s < 60.0 * end_min)
     F = frames[sel].reshape(sel.sum(), -1).astype(float)
@@ -158,7 +158,7 @@ def lagged_correlation(frames: np.ndarray, t_s: np.ndarray, start_min: float, en
 
 
 def drift_window(path: Path) -> list[dict]:
-    """lagged_correlation() of the drift run for every REAL_WARM drift_windows_min start, with the SLM rate there."""
+    """lagged_correlation() of the drift run for every REAL_WARM_OLD drift_windows_min start, with the SLM rate there."""
     saved = np.load(path)
     table = dict(zip([str(c) for c in saved["columns"]], saved["table"].T))
     out = []

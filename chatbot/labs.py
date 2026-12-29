@@ -21,7 +21,7 @@ import subprocess
 import sys
 
 from config import CHATBOT as SETTINGS
-from config import DEVICE_LOCK, HARDWARE, REAL_AGENT_RUN, REAL_BOX
+from config import DEVICE_LOCK, HARDWARE, MCP, REAL_AGENT_RUN, REAL_BOX
 from real_lab import device_lock
 
 LIST_DEVICES = ('Get-PnpDevice -PresentOnly -Status OK | ForEach-Object '
@@ -96,11 +96,13 @@ class Labs:
         self.box_url, self.room_url = box_url or REAL_BOX["url"], room_url
 
     def make(self, lab: str):
-        """A new lab, "sim" (warm_lab) or "real": nothing of an earlier one is in it. The real one opens no device,
+        """A new lab, "sim" (warm_lab with the PID MCP pid) or "real": nothing of an earlier one is in it. The real one opens no device,
         but takes the device lock until its close() (DevicesInUse if another program has it)."""
         if lab == "sim":
             from agents.core.lab_api import warm_lab
-            return warm_lab(SETTINGS["sim_seed"], SETTINGS["sim_variant"], state=self.state, run_name=SETTINGS["run_name"])
+            from box_simulation.thermostat import pid_gains
+            return warm_lab(SETTINGS["sim_seed"], SETTINGS["sim_variant"], state=self.state, run_name=SETTINGS["run_name"],
+                            box_settings=pid_gains(MCP["pid"]) or None)
         held = device_lock.acquire()               # before the lab writes its run into the lab database
         try:
             raw = self._real(self.state)
