@@ -1208,6 +1208,30 @@ def plot_lag_curves(runs: dict[str, dict], levels: list[float], weak_s: float, p
     return _save(fig, path, dpi)
 
 
+def plot_runs_small(runs: dict[str, tuple[np.ndarray, np.ndarray]], path: str | Path, xlabel: str, ylabel: str,
+                    xlim: tuple[float, float], ylim: tuple[float, float] | None = None, legend: str = "best",
+                    dpi: int = 200) -> Path:
+    """Up to three runs, label -> (minutes (k,), values (k,)), as plain lines with large text and no title, for a picture
+    about 8 cm wide in a report. Saved without the tight cut of _save, so that all these pictures have the same size."""
+    fig, ax = plt.subplots(figsize=(6.5, 5), layout="constrained", facecolor="white")
+    for (label, (t_min, values)), color in zip(runs.items(), RUN_COLORS):
+        ax.plot(t_min, values, color=color, linewidth=2.5, label=label)
+    ax.set_xlabel(xlabel, fontsize=17)
+    ax.set_ylabel(ylabel, fontsize=17)
+    ax.tick_params(labelsize=15)
+    ax.xaxis.set_major_locator(plt.MultipleLocator(5))
+    ax.set_xlim(*xlim)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    ax.grid(alpha=GRID_ALPHA)
+    ax.legend(loc=legend, fontsize=15)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+    return path
+
+
 def _band_line(ax: plt.Axes, x: np.ndarray, values: dict[str, np.ndarray], color: str, name: str) -> None:
     """Median as a line and 10 - 90 % as a light band in one color, each (k,) over x (k,)."""
     ax.fill_between(x, values["p10"], values["p90"], color=color, alpha=0.2, linewidth=0, label=f"{name}: 10-90 %")
